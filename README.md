@@ -1,74 +1,73 @@
 # dshot-omarchy
 
-Captura de pantalla al estilo Lightshot, hecha para **Omarchy (Arch + Hyprland)**. Programa nativo en C
-**sin toolkit**: ni GTK ni Qt ni Python. Habla directo con Hyprland (Wayland + layer-shell) y dibuja todo a
-mano con cairo. Sin bandeja ni proceso residente: se abre con una tecla, haces la captura, la anotas encima y
-se cierra.
+Lightshot-style screenshot, annotation and OCR, made for **Omarchy (Arch + Hyprland)**. A native C program
+with **no toolkit**: no GTK, no Qt, no Python. It talks to Hyprland directly (Wayland + layer-shell) and draws
+everything by hand with cairo. No tray and nothing running in the background: press a key, take the shot,
+mark it up in place, and it closes.
 
-En un portátil con Omarchy aparece en ~75 ms (Omasnap: ~170 ms) y usa ~41 MB de RAM (Omasnap: ~74 MB).
+On an Omarchy laptop it appears in ~75 ms (Omasnap: ~170 ms) and uses ~41 MB of RAM (Omasnap: ~74 MB).
 
-*Lightshot-style screenshot, annotation and OCR for Omarchy. Native C, no toolkit: Wayland + cairo.*
+## What it does
 
-## Qué hace
+- **Smart selection**: drag a region, click a window to take it whole, or click empty space for the whole
+  monitor.
+- **Mark up the shot in place**, no separate editor: rectangle, arrow, pen and text (accents and ñ work), in
+  red, blue, green, yellow or white, with undo.
+- **Copy** the image to the clipboard (Ctrl+C or Enter), **save** a PNG (Ctrl+S), or **copy the text** in the
+  image with OCR, Spanish and English (O).
+- Adjust the region with its 8 handles; its real size in pixels is shown above it.
+- Colors follow the **current Omarchy theme** (`~/.local/state/omarchy/current/theme/colors.toml`).
+- Captures only the active monitor (rotated monitors too), in process with `ext-image-copy-capture`, like
+  Omasnap; `grim` is only a fallback (if the compositor gives no frame within 0.3 s).
+  `DSHOT_ALL_MONITORS=1` covers every monitor.
+- Pressing the key again while a capture is open closes it.
 
-- **Selección inteligente**: arrastra una región, haz clic en una ventana para tomarla entera, o clic en un
-  espacio vacío para el monitor completo.
-- **Anotar sobre la captura**, sin abrir otro editor: rectángulo, flecha, lápiz y texto (con tildes y ñ), en
-  rojo, azul, verde, amarillo o blanco, y deshacer.
-- **Copiar** la imagen al portapapeles (Ctrl+C o Enter), **guardar** un PNG (Ctrl+S) o **copiar el texto**
-  de la imagen con OCR en español e inglés (O).
-- Ajusta la región con los 8 tiradores; el tamaño real en píxeles se ve encima.
-- Colores y fuente del **tema actual de Omarchy** (`~/.local/state/omarchy/current/theme/colors.toml`).
-- Captura solo el monitor activo (también girado), dentro del propio proceso con `ext-image-copy-capture`
-  (como Omasnap); `grim` solo como respaldo (si el compositor no responde en 0,3 s).
-  `DSHOT_ALL_MONITORS=1` cubre todos los monitores.
-- Volver a pulsar la tecla con la captura abierta la cierra.
+## Keys
 
-## Teclas
-
-| Tecla | Acción |
+| Key | Action |
 |---|---|
-| R · A · P · T | Rectángulo · flecha · lápiz · texto |
-| C | Cambiar color |
-| Ctrl+Z | Deshacer |
-| Ctrl+C · Enter | Copiar imagen y cerrar |
-| Ctrl+S | Guardar PNG y cerrar |
-| O | Copiar el texto (OCR) y cerrar |
-| Clic derecho | Terminar texto · quitar región · cerrar |
-| Esc | Terminar texto · cerrar |
+| R · A · P · T | Rectangle · arrow · pen · text |
+| C | Next color |
+| Ctrl+Z | Undo |
+| Ctrl+C · Enter | Copy the image and close |
+| Ctrl+S | Save a PNG and close |
+| O | Copy the text (OCR) and close |
+| Right click | Finish text · clear the region · close |
+| Esc | Finish text · close |
 
-Las capturas se guardan en `$OMARCHY_SCREENSHOT_DIR` si existe, si no en `~/Pictures/Screenshots`.
-El OCR usa `$OMARCHY_OCR_LANGS` (por defecto `spa+eng`).
+Screenshots are saved to `$OMARCHY_SCREENSHOT_DIR` if set, otherwise `~/Pictures/Screenshots`.
+OCR uses `$OMARCHY_OCR_LANGS` (default `spa+eng`).
 
-## Instalar
+## Install
 
-Todo lo que necesita ya viene con Omarchy (wayland, cairo, pango, json-glib, libxkbcommon, wl-clipboard,
-tesseract).
+Everything it needs already ships with Omarchy (wayland, cairo, pango, json-glib, libxkbcommon,
+wl-clipboard, tesseract).
 
 ```sh
 git clone https://github.com/dani3lsamir/dshot-omarchy.git
 cd dshot-omarchy
-./install.sh                                   # tecla Super+Shift+D; Omasnap queda igual
-./install.sh --keys "PRINT" "SUPER + SHIFT + S"  # o reemplaza esas teclas
+./install.sh                                                          # key: Super+Shift+D
+./install.sh --keys "PRINT" "SUPER + SHIFT + S" "SUPER + CTRL + ALT + C"  # or take over Omarchy's screenshot keys
 ```
 
-Instala en `~/.local` (sin sudo), escribe `~/.config/hypr/dshot.lua` (regla sin animación + tecla) y añade
-una línea protegida `pcall(require, "hypr.dshot")` a `hyprland.lua` (si el módulo falta o falla, Hyprland lo ignora). Desinstalar:
-`~/.local/share/dshot-omarchy/uninstall.sh` (deja `hyprland.lua` como estaba).
+It installs to `~/.local` (no sudo), writes `~/.config/hypr/dshot.lua` (overlay rule without animation, and
+the keys) and adds one guarded line `pcall(require, "hypr.dshot")` to `hyprland.lua` (if the module is
+missing or broken, Hyprland ignores it). Uninstall: `~/.local/share/dshot-omarchy/uninstall.sh` (leaves
+`hyprland.lua` as it was).
 
-Como paquete de Arch: `makepkg -si` con el `PKGBUILD` del repo.
+As an Arch package: `makepkg -si` with the repo's `PKGBUILD`.
 
-## Compilar y probar
+## Build and test
 
 ```sh
 meson setup build && meson compile -C build && meson test -C build
 ```
 
-Para desarrollo: `DSHOT_TIMING=1` imprime los tiempos de arranque; `DSHOT_GRIM=1` fuerza la captura con grim;
-`DSHOT_SELFTEST=1` recorre la selección y el dibujo sin ratón (pruebas).
+For development: `DSHOT_TIMING=1` prints startup timings; `DSHOT_GRIM=1` forces capture with grim;
+`DSHOT_SELFTEST=1` drives the selection and drawing without a mouse (tests).
 
-`protocols/wlr-layer-shell-unstable-v1.xml` viene de wlr-protocols (licencia propia, incluida en el archivo).
+`protocols/wlr-layer-shell-unstable-v1.xml` comes from wlr-protocols (its own license, included in the file).
 
-## Licencia
+## License
 
 MIT.

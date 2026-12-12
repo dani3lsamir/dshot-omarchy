@@ -1,12 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=dshot
-GenericName=Captura de pantalla
-Comment=Captura, anota y copia texto (OCR) al estilo Lightshot
+GenericName=Screenshot
+Comment=Capture, mark up and copy text (OCR), Lightshot style
 Exec=dshot-omarchy
 Icon=dshot-omarchy
 Terminal=false
 StartupNotify=false
-NoDisplay=false
 Categories=Utility;Graphics;
-Keywords=screenshot;captura;ocr;lightshot;
+Keywords=screenshot;capture;ocr;lightshot;

@@ -56,8 +56,8 @@ typedef enum {
 } Item;
 
 static const char *ITEM_TIPS[ITEM_COUNT] = {
-  "Rectángulo (R)", "Flecha (A)", "Lápiz (P)", "Texto (T)", "Color (C)", NULL, "Deshacer (Ctrl+Z)",
-  NULL, "Copiar texto · OCR (O)", "Copiar imagen (Ctrl+C · Enter)", "Guardar PNG (Ctrl+S)", NULL, "Cerrar (Esc)",
+  "Rectangle (R)", "Arrow (A)", "Pen (P)", "Text (T)", "Color (C)", NULL, "Undo (Ctrl+Z)",
+  NULL, "Copy text · OCR (O)", "Copy image (Ctrl+C · Enter)", "Save PNG (Ctrl+S)", NULL, "Close (Esc)",
 };
 
 static const Rgb PALETTE[] = {
@@ -672,8 +672,8 @@ static void copy_image(Overlay *o) {
   cairo_surface_t *img = composed(o);
   g_autoptr(GBytes) png = surface_png(img);
   cairo_surface_destroy(img);
-  if (wl_copy(png, "image/png")) notify("󰄀", "Captura copiada", NULL, NULL);
-  else notify("󰅙", "No se pudo copiar", "¿Está instalado wl-clipboard?", NULL);
+  if (wl_copy(png, "image/png")) notify("󰄀", "Screenshot copied", NULL, NULL);
+  else notify("󰅙", "Could not copy", "Is wl-clipboard installed?", NULL);
   quit(o->app);
 }
 
@@ -700,8 +700,8 @@ static void save_image(Overlay *o) {
   cairo_surface_t *img = composed(o);
   cairo_status_t st = cairo_surface_write_to_png(img, path);
   cairo_surface_destroy(img);
-  if (st == CAIRO_STATUS_SUCCESS) notify("󰄀", "Captura guardada", path, path);
-  else notify("󰅙", "No se pudo guardar", path, NULL);
+  if (st == CAIRO_STATUS_SUCCESS) notify("󰄀", "Screenshot saved", path, path);
+  else notify("󰅙", "Could not save", path, NULL);
   quit(o->app);
 }
 
@@ -718,12 +718,12 @@ static void ocr_done(GObject *src, GAsyncResult *res, gpointer data) {
   g_autofree char *text = raw ? g_strndup(raw, n) : g_strdup("");
   g_strstrip(text);
   if (err || !*text) {
-    notify("󰴑", err ? "OCR falló" : "No se encontró texto", err ? err->message : NULL, NULL);
+    notify("󰴑", err ? "OCR failed" : "No text found", err ? err->message : NULL, NULL);
     redraw(o);
     return;
   }
   g_autoptr(GBytes) bytes = g_bytes_new(text, strlen(text));
-  if (wl_copy(bytes, "text/plain;charset=utf-8")) notify("󰴑", "Texto copiado", NULL, NULL);
+  if (wl_copy(bytes, "text/plain;charset=utf-8")) notify("󰴑", "Text copied", NULL, NULL);
   quit(a);
 }
 
@@ -753,11 +753,11 @@ static void extract_text(Overlay *o) {
   GSubprocess *p = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                                G_SUBPROCESS_FLAGS_STDERR_SILENCE, &err);
   if (!p) {
-    notify("󰴑", "OCR no disponible", err->message, NULL);
+    notify("󰴑", "OCR not available", err->message, NULL);
     return;
   }
   a->busy = true;
-  a->busy_text = "Reconociendo texto…";
+  a->busy_text = "Reading text…";
   redraw(o);
   g_subprocess_communicate_async(p, png, NULL, ocr_done, o);
   g_object_unref(p);
@@ -1738,14 +1738,14 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("Uso: dshot-omarchy\n\nCaptura estilo Lightshot para Omarchy: arrastra una región, haz clic en una ventana o\n"
-           "en un espacio vacío para el monitor entero; dibuja y copia (Ctrl+C / Enter), guarda (Ctrl+S)\n"
-           "o copia el texto (OCR). Esc cierra; volver a pulsar la tecla también la cierra.");
+      puts("Usage: dshot-omarchy\n\nLightshot-style screenshot for Omarchy: drag a region, click a window, or click empty\n"
+           "space for the whole monitor; draw, then copy (Ctrl+C / Enter), save (Ctrl+S) or copy the\n"
+           "text (O, OCR in Spanish and English). Esc closes; pressing the key again closes it too.");
       return 0;
     }
   }
   if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
-    g_printerr("dshot-omarchy: necesita Hyprland (Omarchy).\n");
+    g_printerr("dshot-omarchy: needs Hyprland (Omarchy).\n");
     return 1;
   }
   if (!acquire_lock()) return 0;
@@ -1753,20 +1753,20 @@ int main(int argc, char **argv) {
 
   g_autoptr(GArray) hmons = hypr_monitors();
   if (hmons->len == 0) {
-    g_printerr("dshot-omarchy: Hyprland no devolvió monitores.\n");
+    g_printerr("dshot-omarchy: Hyprland returned no monitors.\n");
     return 1;
   }
   bool any_on = false;
   for (guint j = 0; j < hmons->len; j++) any_on |= !g_array_index(hmons, HyprMon, j).dpms_off;
   if (!any_on) { /* like Omasnap: nothing to capture while the screens are off */
-    g_printerr("dshot-omarchy: las pantallas están apagadas.\n");
+    g_printerr("dshot-omarchy: the screens are off.\n");
     return 1;
   }
 
   W.outputs = g_ptr_array_new();
   W.display = wl_display_connect(NULL);
   if (!W.display) {
-    g_printerr("dshot-omarchy: no hay conexión con Wayland.\n");
+    g_printerr("dshot-omarchy: no Wayland connection.\n");
     return 1;
   }
   W.registry = wl_display_get_registry(W.display);
@@ -1774,7 +1774,7 @@ int main(int argc, char **argv) {
   wl_display_roundtrip(W.display); /* globals */
   wl_display_roundtrip(W.display); /* output names, seat capabilities */
   if (!W.compositor || !W.shm || !W.layer_shell) {
-    g_printerr("dshot-omarchy: el compositor no ofrece layer-shell.\n");
+    g_printerr("dshot-omarchy: the compositor does not offer layer-shell.\n");
     return 1;
   }
   mark_time("wayland");
@@ -1797,7 +1797,7 @@ int main(int argc, char **argv) {
   }
   guint n = chosen->len;
   if (n == 0) {
-    g_printerr("dshot-omarchy: no se encontró el monitor activo.\n");
+    g_printerr("dshot-omarchy: the active monitor was not found.\n");
     return 1;
   }
 
@@ -1869,7 +1869,7 @@ int main(int argc, char **argv) {
       frames[k].stride = frames[k].width * 3;
       packed = true;
       if (!frames[k].pixels) {
-        g_printerr("dshot-omarchy: no se pudo capturar %s: %s\n", o->name, err ? err->message : "?");
+        g_printerr("dshot-omarchy: could not capture %s: %s\n", o->name, err ? err->message : "?");
         destroy_surface(o);
         g_ptr_array_remove_index(app.overlays, i);
         continue;
@@ -1910,7 +1910,7 @@ int main(int argc, char **argv) {
   g_ptr_array_free(chosen, TRUE);
   g_ptr_array_free(wl_outs, TRUE);
   if (app.overlays->len == 0) {
-    notify("󰅙", "No se pudo capturar la pantalla", "La pantalla está apagada o el compositor no respondió.", NULL);
+    notify("󰅙", "Could not capture the screen", "The screen is off or the compositor did not answer.", NULL);
     return 1;
   }
 

@@ -18,4 +18,4 @@ if [ -f "$HYPR/hyprland.lua" ]; then
 fi
 command -v hyprctl >/dev/null && hyprctl reload >/dev/null 2>&1
 rm -rf "$STATE"
-echo "dshot-omarchy desinstalado."
+echo "dshot-omarchy uninstalled."

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Installs dshot-omarchy for the current user (no sudo): builds it, copies it to ~/.local and
-# adds its Hyprland rule and key. Everything it needs already ships with Omarchy.
+# adds its Hyprland rule and keys. Everything it needs already ships with Omarchy.
 #
-#   ./install.sh                                   key: Super+Shift+D (Omasnap keeps its keys)
-#   ./install.sh --keys "PRINT" "SUPER + SHIFT + S" replace those keys with dshot instead
+#   ./install.sh                                   key: Super+Shift+D (other keys untouched)
+#   ./install.sh --keys "PRINT" "SUPER + SHIFT + S" bind these keys to dshot instead
 #   ./install.sh --no-keys                         no key at all (run dshot-omarchy yourself)
 set -euo pipefail
 
@@ -13,7 +13,7 @@ while [ $# -gt 0 ]; do
     --keys) shift; KEYS=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do KEYS+=("$1"); shift; done; continue ;;
     --no-keys) KEYS=() ;;
     -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
-    *) echo "Opción desconocida: $1" >&2; exit 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
@@ -34,18 +34,18 @@ for p in wayland wayland-protocols cairo pango glib2 json-glib libxkbcommon meso
   pacman -Q "$p" >/dev/null 2>&1 || missing+=("$p")
 done
 if [ ${#missing[@]} -gt 0 ]; then
-  echo "Faltan paquetes: ${missing[*]}" >&2
-  echo "Instálalos con: sudo pacman -S --needed ${missing[*]}" >&2
+  echo "Missing packages: ${missing[*]}" >&2
+  echo "Install them with: sudo pacman -S --needed ${missing[*]}" >&2
   exit 1
 fi
 
-say "Compilando"
+say "Building"
 meson setup "$SRC/build" "$SRC" --prefix="$PREFIX" --buildtype=release --wipe >/dev/null 2>&1 \
   || meson setup "$SRC/build" "$SRC" --prefix="$PREFIX" --buildtype=release >/dev/null
 meson compile -C "$SRC/build" >/dev/null
 meson test -C "$SRC/build" --print-errorlogs >/dev/null
 
-say "Instalando en $PREFIX"
+say "Installing to $PREFIX"
 meson install -C "$SRC/build" --quiet
 mkdir -p "$STATE"
 cp "$SRC/build/meson-logs/install-log.txt" "$STATE/installed-files.txt"
@@ -54,13 +54,13 @@ chmod +x "$STATE/uninstall.sh"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
 
 if [ -f "$HYPR/hyprland.lua" ]; then
-  say "Hyprland: regla de la capa${KEYS:+ y tecla(s): ${KEYS[*]}}"
+  say "Hyprland: overlay rule${KEYS:+ and key(s): ${KEYS[*]}}"
   {
-    echo "-- dshot-omarchy (escrito por install.sh; lo quita ~/.local/share/dshot-omarchy/uninstall.sh)."
-    echo "-- La captura muestra una imagen congelada: debe aparecer al instante, sin animación."
+    echo "-- dshot-omarchy (written by install.sh; removed by ~/.local/share/dshot-omarchy/uninstall.sh)."
+    echo "-- The capture shows a frozen frame: it must appear at once, without animation."
     echo 'hl.layer_rule({ match = { namespace = "^dshot$" }, no_anim = true, animation = "none" })'
     for k in "${KEYS[@]}"; do
-      echo "o.rebind(\"$k\", \"Captura (dshot)\", \"$PREFIX/bin/dshot-omarchy\")"
+      echo "o.rebind(\"$k\", \"Screenshot (dshot)\", \"$PREFIX/bin/dshot-omarchy\")"
     done
   } > "$MODULE"
   if ! grep -qxF "$REQUIRE" "$HYPR/hyprland.lua"; then
@@ -72,11 +72,11 @@ if [ -f "$HYPR/hyprland.lua" ]; then
   hyprctl reload >/dev/null 2>&1 || true
   errors="$(hyprctl configerrors 2>/dev/null | grep -v '^$' || true)"
   if [ -n "$errors" ]; then
-    echo "Hyprland reporta errores de configuración:" >&2
+    echo "Hyprland reports configuration errors:" >&2
     echo "$errors" >&2
   fi
 fi
 
 echo
-echo "Listo. Captura con: ${KEYS[*]:-dshot-omarchy}"
-echo "Desinstalar: $STATE/uninstall.sh"
+echo "Done. Screenshot with: ${KEYS[*]:-dshot-omarchy}"
+echo "Uninstall: $STATE/uninstall.sh"
