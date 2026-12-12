@@ -127,8 +127,9 @@ static bool all(Job *jobs, guint n, bool done_field_ready) {
 /* Dispatches the private queue, waiting at most until `deadline` (monotonic µs). False on
  * timeout or error: a monitor that is off (DPMS) never produces a frame. */
 static bool dispatch_until(struct wl_display *wl, struct wl_event_queue *q, gint64 deadline) {
-  while (wl_display_prepare_read_queue(wl, q) != 0)
-    if (wl_display_dispatch_queue_pending(wl, q) < 0) return false;
+  /* Events already queued (often read by GTK on our behalf): handle them and let the caller
+   * check whether it is done before waiting for more. */
+  if (wl_display_prepare_read_queue(wl, q) != 0) return wl_display_dispatch_queue_pending(wl, q) >= 0;
   wl_display_flush(wl);
   gint64 left = deadline - g_get_monotonic_time();
   struct pollfd pfd = {wl_display_get_fd(wl), POLLIN, 0};
@@ -173,6 +174,7 @@ Capture *capture_begin(GdkDisplay *display, GdkMonitor **monitors, guint n) {
   if (!(g->shm && g->copy && g->sources)) return c;
 
   for (guint i = 0; i < n; i++) {
+    if (!monitors[i]) continue; /* the caller reads this one with grim */
     struct wl_output *out = gdk_wayland_monitor_get_wl_output(monitors[i]);
     if (!out) continue;
     c->jobs[i].source = ext_output_image_capture_source_manager_v1_create_source(g->sources, out);
@@ -206,9 +208,16 @@ Capture *capture_begin(GdkDisplay *display, GdkMonitor **monitors, guint n) {
 
 void capture_finish(Capture *c, Frame *frames) {
   if (!c) return;
-  gint64 deadline = g_get_monotonic_time() + 1500 * 1000;
+  /* Hyprland renders a monitor only when something on it changes; if no frame comes quickly,
+   * that monitor is left to grim (wlr-screencopy), which Hyprland answers at once. */
+  gint64 deadline = g_get_monotonic_time() + 300 * 1000;
   while (!all(c->jobs, c->n, true))
     if (!dispatch_until(c->wl, c->queue, deadline)) break;
+  for (guint i = 0; g_getenv("DSHOT_TIMING") && i < c->n; i++) {
+    Job *j = &c->jobs[i];
+    g_print("capture[%u]: session=%d constraints=%d %dx%d ready=%d failed=%d transform=%u\n", i, j->session != NULL,
+            j->constraints_done, j->width, j->height, j->ready, j->failed, j->transform);
+  }
   for (guint i = 0; i < c->n; i++) {
     Job *j = &c->jobs[i];
     /* Rotated outputs arrive in panel orientation: leave those to grim. */

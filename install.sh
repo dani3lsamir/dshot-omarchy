@@ -23,7 +23,8 @@ PREFIX="$HOME/.local"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 HYPR="$CONFIG/hypr"
 MODULE="$HYPR/dshot.lua"
-REQUIRE='require("hypr.dshot")  -- dshot-omarchy (install.sh)'
+# pcall: if dshot.lua is ever missing or broken, Hyprland ignores it instead of reporting an error.
+REQUIRE='pcall(require, "hypr.dshot")  -- dshot-omarchy (install.sh)'
 STATE="${XDG_DATA_HOME:-$HOME/.local/share}/dshot-omarchy"
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -62,8 +63,9 @@ if [ -f "$HYPR/hyprland.lua" ]; then
       echo "o.rebind(\"$k\", \"Captura (dshot)\", \"$PREFIX/bin/dshot-omarchy\")"
     done
   } > "$MODULE"
-  if ! grep -qF 'require("hypr.dshot")' "$HYPR/hyprland.lua"; then
-    cp "$HYPR/hyprland.lua" "$STATE/hyprland.lua.before-dshot"
+  if ! grep -qxF "$REQUIRE" "$HYPR/hyprland.lua"; then
+    [ -f "$STATE/hyprland.lua.before-dshot" ] || cp "$HYPR/hyprland.lua" "$STATE/hyprland.lua.before-dshot"
+    sed -i '/^require("hypr\.dshot")/d; /^pcall(require, "hypr\.dshot")/d' "$HYPR/hyprland.lua"  # older form
     [ -n "$(tail -c1 "$HYPR/hyprland.lua")" ] && echo >> "$HYPR/hyprland.lua"
     printf '%s\n' "$REQUIRE" >> "$HYPR/hyprland.lua"
   fi

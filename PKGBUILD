@@ -1,6 +1,6 @@
 # Maintainer: Daniel Aguilar <dani3lsamir at users dot noreply dot github dot com>
 pkgname=dshot-omarchy
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Lightshot-style screenshot, annotation and OCR for Omarchy (Hyprland), native GTK4 + layer-shell"
 arch=('x86_64' 'aarch64')

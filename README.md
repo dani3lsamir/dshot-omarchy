@@ -16,7 +16,9 @@ captura, la anotas encima y se cierra.
   de la imagen con OCR en español e inglés (O).
 - Ajusta la región con los 8 tiradores; el tamaño real en píxeles se ve encima.
 - Colores y fuente del **tema actual de Omarchy** (`~/.local/state/omarchy/current/theme/colors.toml`).
-- Captura dentro del propio proceso con `ext-image-copy-capture` (como Omasnap); `grim` solo como respaldo.
+- Captura solo el monitor activo, dentro del propio proceso con `ext-image-copy-capture` (como Omasnap);
+  `grim` solo como respaldo (monitores girados, o si el compositor no responde en 0,3 s).
+  `DSHOT_ALL_MONITORS=1` cubre todos los monitores.
 - Volver a pulsar la tecla con la captura abierta la cierra.
 
 ## Teclas
@@ -47,7 +49,7 @@ cd dshot-omarchy
 ```
 
 Instala en `~/.local` (sin sudo), escribe `~/.config/hypr/dshot.lua` (regla sin animación + tecla) y añade
-una línea `require("hypr.dshot")` a `hyprland.lua`. Desinstalar:
+una línea protegida `pcall(require, "hypr.dshot")` a `hyprland.lua` (si el módulo falta o falla, Hyprland lo ignora). Desinstalar:
 `~/.local/share/dshot-omarchy/uninstall.sh` (deja `hyprland.lua` como estaba).
 
 Como paquete de Arch: `makepkg -si` con el `PKGBUILD` del repo.

@@ -14,7 +14,7 @@ if [ -f "$STATE/installed-files.txt" ]; then
 fi
 rm -f "$HYPR/dshot.lua"
 if [ -f "$HYPR/hyprland.lua" ]; then
-  sed -i '/^require("hypr\.dshot")/d' "$HYPR/hyprland.lua"
+  sed -i '/^require("hypr\.dshot")/d; /^pcall(require, "hypr\.dshot")/d' "$HYPR/hyprland.lua"
 fi
 command -v hyprctl >/dev/null && hyprctl reload >/dev/null 2>&1
 rm -rf "$STATE"

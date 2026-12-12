@@ -1112,7 +1112,10 @@ typedef struct {
   double x, y, w, h;
   gint64 active_ws, special_ws;
   bool focused, dpms_off;
+  int transform;
 } HyprMon;
+
+static bool any_focused_monitor(GArray *mons);
 
 static GArray *hypr_monitors(void) {
   GArray *mons = g_array_new(FALSE, TRUE, sizeof(HyprMon));
@@ -1131,10 +1134,17 @@ static GArray *hypr_monitors(void) {
     h.active_ws = nested_id(m, "activeWorkspace");
     h.special_ws = nested_id(m, "specialWorkspace");
     h.focused = obj_bool(m, "focused");
+    h.transform = (int)obj_int(m, "transform");
     h.dpms_off = json_object_has_member(m, "dpmsStatus") && !json_object_get_boolean_member(m, "dpmsStatus");
     g_array_append_val(mons, h);
   }
   return mons;
+}
+
+static bool any_focused_monitor(GArray *mons) {
+  for (guint i = 0; i < mons->len; i++)
+    if (g_array_index(mons, HyprMon, i).focused && !g_array_index(mons, HyprMon, i).dpms_off) return true;
+  return false;
 }
 
 static void load_windows(Overlay *o, HyprMon *hm, JsonArray *clients) {
@@ -1350,7 +1360,10 @@ int main(int argc, char **argv) {
     HyprMon *hm = NULL;
     for (guint j = 0; j < hmons->len; j++)
       if (conn && !strcmp(g_array_index(hmons, HyprMon, j).name, conn)) hm = &g_array_index(hmons, HyprMon, j);
-    if (!hm) {
+    /* Like Omasnap, only the monitor you are working on (DSHOT_ALL_MONITORS=1 for all):
+     * capturing an idle second monitor makes the overlay wait for it. */
+    bool all_monitors = g_strcmp0(g_getenv("DSHOT_ALL_MONITORS"), "1") == 0;
+    if (!hm || (!all_monitors && !hm->focused && any_focused_monitor(hmons))) {
       g_object_unref(gm);
       continue;
     }
@@ -1361,7 +1374,11 @@ int main(int argc, char **argv) {
    * mapped, so the overlay never sees itself. While the compositor works, the windows are built
    * and realized (GTK's renderer starts up), but only presented once the frames are in. */
   Frame *frames = g_new0(Frame, n ? n : 1);
-  Capture *cap = g_getenv("DSHOT_GRIM") ? NULL : capture_begin(display, gm_list, n);
+  GdkMonitor **ext_list = g_new0(GdkMonitor *, n ? n : 1);
+  for (guint i = 0; i < n; i++)
+    ext_list[i] = hm_list[i]->transform == 0 && !hm_list[i]->dpms_off ? gm_list[i] : NULL; /* rotated: grim */
+  Capture *cap = g_getenv("DSHOT_GRIM") ? NULL : capture_begin(display, ext_list, n);
+  g_free(ext_list);
   mark_time("capture requested");
 
   for (guint i = 0; i < n; i++) {
