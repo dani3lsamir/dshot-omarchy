@@ -1,10 +1,13 @@
 # dshot-omarchy
 
 Captura de pantalla al estilo Lightshot, hecha para **Omarchy (Arch + Hyprland)**. Programa nativo en C
-con GTK4 y layer-shell: sin Python, sin Qt, sin bandeja ni proceso residente. Se abre con una tecla, haces la
-captura, la anotas encima y se cierra.
+**sin toolkit**: ni GTK ni Qt ni Python. Habla directo con Hyprland (Wayland + layer-shell) y dibuja todo a
+mano con cairo. Sin bandeja ni proceso residente: se abre con una tecla, haces la captura, la anotas encima y
+se cierra.
 
-*Lightshot-style screenshot, annotation and OCR for Omarchy. Native C, GTK4 + layer-shell.*
+En un portátil con Omarchy aparece en ~75 ms (Omasnap: ~170 ms) y usa ~41 MB de RAM (Omasnap: ~74 MB).
+
+*Lightshot-style screenshot, annotation and OCR for Omarchy. Native C, no toolkit: Wayland + cairo.*
 
 ## Qué hace
 
@@ -16,8 +19,8 @@ captura, la anotas encima y se cierra.
   de la imagen con OCR en español e inglés (O).
 - Ajusta la región con los 8 tiradores; el tamaño real en píxeles se ve encima.
 - Colores y fuente del **tema actual de Omarchy** (`~/.local/state/omarchy/current/theme/colors.toml`).
-- Captura solo el monitor activo, dentro del propio proceso con `ext-image-copy-capture` (como Omasnap);
-  `grim` solo como respaldo (monitores girados, o si el compositor no responde en 0,3 s).
+- Captura solo el monitor activo (también girado), dentro del propio proceso con `ext-image-copy-capture`
+  (como Omasnap); `grim` solo como respaldo (si el compositor no responde en 0,3 s).
   `DSHOT_ALL_MONITORS=1` cubre todos los monitores.
 - Volver a pulsar la tecla con la captura abierta la cierra.
 
@@ -39,7 +42,8 @@ El OCR usa `$OMARCHY_OCR_LANGS` (por defecto `spa+eng`).
 
 ## Instalar
 
-Todo lo que necesita ya viene con Omarchy (gtk4, gtk4-layer-shell, json-glib, wl-clipboard, tesseract).
+Todo lo que necesita ya viene con Omarchy (wayland, cairo, pango, json-glib, libxkbcommon, wl-clipboard,
+tesseract).
 
 ```sh
 git clone https://github.com/dani3lsamir/dshot-omarchy.git
@@ -60,7 +64,10 @@ Como paquete de Arch: `makepkg -si` con el `PKGBUILD` del repo.
 meson setup build && meson compile -C build && meson test -C build
 ```
 
-Para desarrollo: `DSHOT_TIMING=1` imprime los tiempos de arranque; `DSHOT_GRIM=1` fuerza la captura con grim.
+Para desarrollo: `DSHOT_TIMING=1` imprime los tiempos de arranque; `DSHOT_GRIM=1` fuerza la captura con grim;
+`DSHOT_SELFTEST=1` recorre la selección y el dibujo sin ratón (pruebas).
+
+`protocols/wlr-layer-shell-unstable-v1.xml` viene de wlr-protocols (licencia propia, incluida en el archivo).
 
 ## Licencia
 

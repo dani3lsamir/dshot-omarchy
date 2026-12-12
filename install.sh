@@ -30,7 +30,7 @@ STATE="${XDG_DATA_HOME:-$HOME/.local/share}/dshot-omarchy"
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
 missing=()
-for p in gtk4 gtk4-layer-shell json-glib wayland wayland-protocols meson gcc wl-clipboard tesseract tesseract-data-eng tesseract-data-spa; do
+for p in wayland wayland-protocols cairo pango glib2 json-glib libxkbcommon meson gcc wl-clipboard tesseract tesseract-data-eng tesseract-data-spa; do
   pacman -Q "$p" >/dev/null 2>&1 || missing+=("$p")
 done
 if [ ${#missing[@]} -gt 0 ]; then

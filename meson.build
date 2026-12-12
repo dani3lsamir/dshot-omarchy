@@ -1,32 +1,44 @@
 project('dshot-omarchy', 'c',
-  version : '0.1.1',
+  version : '0.2.0',
   license : 'MIT',
   meson_version : '>= 1.0',
   default_options : ['c_std=gnu17', 'warning_level=2', 'buildtype=release', 'b_lto=true'])
 
-# gtk4-layer-shell must come before libwayland-client in the link order.
-layer_shell = dependency('gtk4-layer-shell-0')
-gtk = dependency('gtk4', version : '>= 4.14')
-json = dependency('json-glib-1.0')
+# No toolkit: Wayland, cairo/pango for drawing, xkbcommon for the keyboard.
 wayland = dependency('wayland-client')
-protocols_dir = dependency('wayland-protocols').get_variable('pkgdatadir')
-scanner = find_program(dependency('wayland-scanner', native : true).get_variable('wayland_scanner'))
+cairo = dependency('cairo')
+pangocairo = dependency('pangocairo')
+gio = dependency('gio-unix-2.0')
+json = dependency('json-glib-1.0')
+xkb = dependency('xkbcommon')
+m = meson.get_compiler('c').find_library('m')
 
+wp = dependency('wayland-protocols').get_variable('pkgdatadir')
+scanner = find_program(dependency('wayland-scanner', native : true).get_variable('wayland_scanner'))
+protocols = {
+  'wlr-layer-shell-unstable-v1' : meson.current_source_dir() / 'protocols/wlr-layer-shell-unstable-v1.xml',
+  'xdg-shell' : wp / 'stable/xdg-shell/xdg-shell.xml',
+  'viewporter' : wp / 'stable/viewporter/viewporter.xml',
+  'tablet-v2' : wp / 'stable/tablet/tablet-v2.xml',
+  'cursor-shape-v1' : wp / 'staging/cursor-shape/cursor-shape-v1.xml',
+  'fractional-scale-v1' : wp / 'staging/fractional-scale/fractional-scale-v1.xml',
+  'ext-foreign-toplevel-list-v1' : wp / 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml',
+  'ext-image-capture-source-v1' : wp / 'staging/ext-image-capture-source/ext-image-capture-source-v1.xml',
+  'ext-image-copy-capture-v1' : wp / 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml',
+}
 protocol_sources = []
-foreach name : ['ext-foreign-toplevel-list-v1', 'ext-image-capture-source-v1', 'ext-image-copy-capture-v1']
-  xml = protocols_dir / 'staging' / name.replace('-v1', '') / name + '.xml'
+foreach name, xml : protocols
   protocol_sources += custom_target(name + '-header', input : xml, output : name + '-client-protocol.h',
     command : [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
   protocol_sources += custom_target(name + '-code', input : xml, output : name + '-protocol.c',
     command : [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 endforeach
-m = meson.get_compiler('c').find_library('m')
 
 geom = static_library('geom', 'src/geom.c', dependencies : m)
 
 executable('dshot-omarchy', 'src/dshot.c', 'src/capture.c', protocol_sources,
   link_with : geom,
-  dependencies : [layer_shell, gtk, json, wayland, m],
+  dependencies : [wayland, cairo, pangocairo, gio, json, xkb, m],
   c_args : ['-DDSHOT_VERSION="' + meson.project_version() + '"', '-Wno-unused-parameter'],
   install : true)
 

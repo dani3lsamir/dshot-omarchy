@@ -1,16 +1,25 @@
+#define _GNU_SOURCE /* memfd_create */
 /* dshot-omarchy: Lightshot-style screenshot, annotation and OCR for Omarchy (Hyprland).
  *
- * One process per capture: every monitor is read with grim before anything is shown, then a
- * layer-shell overlay per monitor shows that frozen frame. Smart selection (drag a region,
- * click a window, or click empty space for the monitor), then annotate in place and copy,
- * save or OCR. Colors and font follow the current Omarchy theme.
+ * No toolkit: one Wayland connection, a layer-shell surface drawn by hand with cairo into shared
+ * memory, input read directly (xkbcommon for the keyboard). The focused monitor is captured in
+ * process (ext-image-copy-capture) before anything is shown. Smart selection (drag a region,
+ * click a window, or click empty space for the monitor), then annotate in place and copy, save
+ * or OCR. Colors and font follow the current Omarchy theme.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <cairo.h>
+#include <gio/gio.h>
 #include <glib-unix.h>
-#include <gtk/gtk.h>
-#include <gtk4-layer-shell.h>
 #include <json-glib/json-glib.h>
+#include <linux/input-event-codes.h>
+#include <locale.h>
+#include <pango/pangocairo.h>
+#include <sys/mman.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon-compose.h>
+#include <xkbcommon/xkbcommon.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -23,7 +32,11 @@
 #include <unistd.h>
 
 #include "capture.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
 #include "geom.h"
+#include "viewporter-client-protocol.h"
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #define DIM_ALPHA (110.0 / 255.0)
 #define MIN_SELECTION 6.0
@@ -64,23 +77,38 @@ typedef struct {
 } Mark;
 
 typedef struct App App;
+typedef struct Overlay Overlay;
 
 typedef struct {
+  Overlay *owner;
+  struct wl_buffer *wl;
+  void *data;
+  size_t size;
+  int w, h, stride;
+  bool busy;
+  cairo_surface_t *cs;
+} Buffer;
+
+struct Overlay {
   App *app;
-  GdkMonitor *gmon;
+  struct wl_output *output;
   char *name;
   double vw, vh;
   GBytes *pixels; /* the monitor's frame, device pixels: BGRX rows (in-process) or packed RGB (grim) */
   int iw, ih, stride;
   bool packed_rgb, dpms_off;
-  GdkTexture *texture;
+  cairo_surface_t *shot; /* the frame as cairo RGB24 (in place for BGRX) */
   WinInfo *wins;
   size_t nwins;
   bool focused;
 
-  GtkWindow *window;
-  GtkWidget *view;
-  GtkIMContext *im;
+  struct wl_surface *surface;
+  struct zwlr_layer_surface_v1 *layer;
+  struct wp_viewport *viewport;
+  struct wp_fractional_scale_v1 *fractional;
+  double scale;
+  bool configured, mapped, frame_pending, dirty, kb_exclusive;
+  Buffer bufs[2];
 
   bool has_sel, selecting, pressing, dragging;
   Rect sel, hover;
@@ -90,7 +118,7 @@ typedef struct {
   int bar_hover, bar_press;
   Mark *active, *editing;
   GPtrArray *marks;
-} Overlay;
+};
 
 struct App {
   GMainLoop *loop;
@@ -104,6 +132,44 @@ struct App {
   int exit_status;
 };
 
+typedef struct {
+  struct wl_output *output;
+  char *name;
+} Output;
+
+/* The Wayland side: one connection, its globals, and the seat's input state. */
+static struct {
+  struct wl_display *display;
+  struct wl_registry *registry;
+  struct wl_compositor *compositor;
+  struct wl_shm *shm;
+  struct wl_seat *seat;
+  struct zwlr_layer_shell_v1 *layer_shell;
+  struct wp_cursor_shape_manager_v1 *cursor_manager;
+  struct wp_viewporter *viewporter;
+  struct wp_fractional_scale_manager_v1 *fractional;
+  GPtrArray *outputs;
+  struct wl_pointer *pointer;
+  struct wl_keyboard *keyboard;
+  struct wp_cursor_shape_device_v1 *cursor_device;
+  uint32_t pointer_serial, cursor_shape;
+  Overlay *pointer_focus, *kb_focus;
+  double px, py;
+  struct xkb_context *xkb;
+  struct xkb_keymap *keymap;
+  struct xkb_state *state;
+  struct xkb_compose_state *compose;
+  int repeat_rate, repeat_delay;
+  guint repeat_source;
+  uint32_t repeat_key;
+} W;
+
+static App *APP;
+
+static void render(Overlay *o);
+static void take_keyboard(Overlay *o);
+static void set_cursor(uint32_t shape);
+
 /* ---------------------------------------------------------------- helpers */
 
 static gint64 start_time;
@@ -116,7 +182,6 @@ static Rgb current_color(App *a) { return PALETTE[a->color % PALETTE_N]; }
 
 static void set_rgb(cairo_t *cr, Rgb c, double alpha) { cairo_set_source_rgba(cr, c.r, c.g, c.b, alpha); }
 
-static GdkRGBA rgba(Rgb c, double a) { return (GdkRGBA){(float)c.r, (float)c.g, (float)c.b, (float)a}; }
 
 static void load_theme(Theme *t) {
   parse_hex("#1e1e2e", &t->background);
@@ -546,108 +611,10 @@ static void draw_bar(cairo_t *cr, Overlay *o) {
   }
 }
 
-/* ---------------------------------------------------------------- view widget */
-
-#define DSHOT_TYPE_VIEW (dshot_view_get_type())
-G_DECLARE_FINAL_TYPE(DshotView, dshot_view, DSHOT, VIEW, GtkWidget)
-struct _DshotView {
-  GtkWidget parent;
-  Overlay *overlay;
-};
-G_DEFINE_TYPE(DshotView, dshot_view, GTK_TYPE_WIDGET)
-
-static void dim(GtkSnapshot *s, Overlay *o, Rect lit) {
-  GdkRGBA black = {0, 0, 0, (float)DIM_ALPHA};
-  if (rect_empty(lit)) {
-    gtk_snapshot_append_color(s, &black, &GRAPHENE_RECT_INIT(0, 0, (float)o->vw, (float)o->vh));
-    return;
-  }
-  float x0 = (float)lit.x, y0 = (float)lit.y, x1 = (float)(lit.x + lit.w), y1 = (float)(lit.y + lit.h);
-  float W = (float)o->vw, H = (float)o->vh;
-  gtk_snapshot_append_color(s, &black, &GRAPHENE_RECT_INIT(0, 0, W, y0));
-  gtk_snapshot_append_color(s, &black, &GRAPHENE_RECT_INIT(0, y1, W, H - y1));
-  gtk_snapshot_append_color(s, &black, &GRAPHENE_RECT_INIT(0, y0, x0, y1 - y0));
-  gtk_snapshot_append_color(s, &black, &GRAPHENE_RECT_INIT(x1, y0, W - x1, y1 - y0));
-}
-
-static void outline(GtkSnapshot *s, Rect r, GdkRGBA c, float width) {
-  GskRoundedRect rr;
-  gsk_rounded_rect_init_from_rect(&rr, &GRAPHENE_RECT_INIT((float)r.x - width, (float)r.y - width,
-                                                           (float)r.w + 2 * width, (float)r.h + 2 * width), 0);
-  float widths[4] = {width, width, width, width};
-  GdkRGBA colors[4] = {c, c, c, c};
-  gtk_snapshot_append_border(s, &rr, widths, colors);
-}
-
-static void size_badge(GtkSnapshot *s, Overlay *o, Rect r) {
-  int crop[4];
-  device_crop(r, o->vw, o->vh, o->iw, o->ih, crop);
-  char text[64];
-  if (o->app->busy && o->app->busy_text) g_strlcpy(text, o->app->busy_text, sizeof text);
-  else g_snprintf(text, sizeof text, "%d × %d", crop[2], crop[3]);
-  double y = r.y - 4 >= 26 ? r.y - 4 : r.y + 4 + 24;
-  cairo_t *cr = gtk_snapshot_append_cairo(s, &GRAPHENE_RECT_INIT(0, (float)fmax(0, y - 30), (float)o->vw, 34));
-  label(cr, &o->app->theme, text, r.x, y, true, o->vw);
-  cairo_destroy(cr);
-}
-
-static void dshot_view_snapshot(GtkWidget *w, GtkSnapshot *s) {
-  Overlay *o = DSHOT_VIEW(w)->overlay;
-  if (!o->texture) return;
-  Theme *t = &o->app->theme;
-  graphene_rect_t full = GRAPHENE_RECT_INIT(0, 0, (float)o->vw, (float)o->vh);
-  gtk_snapshot_append_scaled_texture(s, o->texture, GSK_SCALING_FILTER_LINEAR, &full);
-  GdkRGBA accent = rgba(t->accent, 1);
-
-  if (!o->has_sel) {
-    Rect lit = rect_empty(o->hover) ? (Rect){0} : o->hover;
-    dim(s, o, lit);
-    if (!rect_empty(lit)) {
-      outline(s, lit, accent, 2);
-      size_badge(s, o, lit);
-    }
-    return;
-  }
-
-  Rect sel = o->sel;
-  dim(s, o, sel);
-  if (o->marks->len || o->active || o->editing) {
-    cairo_t *cr = gtk_snapshot_append_cairo(s, &GRAPHENE_RECT_INIT((float)sel.x, (float)sel.y, (float)sel.w, (float)sel.h));
-    cairo_rectangle(cr, sel.x, sel.y, sel.w, sel.h);
-    cairo_clip(cr);
-    for (guint i = 0; i < o->marks->len; i++) draw_mark(cr, g_ptr_array_index(o->marks, i), false);
-    if (o->active) draw_mark(cr, o->active, false);
-    if (o->editing) draw_mark(cr, o->editing, true);
-    cairo_destroy(cr);
-  }
-  outline(s, sel, accent, 1.5);
-  if (!o->selecting) {
-    double c[16];
-    handle_centers(sel, c);
-    GdkRGBA bg = rgba(t->background, 1);
-    for (int i = 0; i < 8; i++) {
-      float hx = (float)(c[2 * i] - HANDLE_SIZE / 2), hy = (float)(c[2 * i + 1] - HANDLE_SIZE / 2);
-      gtk_snapshot_append_color(s, &accent, &GRAPHENE_RECT_INIT(hx - 1, hy - 1, HANDLE_SIZE + 2, HANDLE_SIZE + 2));
-      gtk_snapshot_append_color(s, &bg, &GRAPHENE_RECT_INIT(hx + 1, hy + 1, HANDLE_SIZE - 2, HANDLE_SIZE - 2));
-    }
-  }
-  size_badge(s, o, sel);
-  if (bar_visible(o)) {
-    Rect bar, btn[ITEM_COUNT];
-    bar_layout(o, &bar, btn);
-    /* Room for the tooltip under or over the bar. */
-    cairo_t *cr = gtk_snapshot_append_cairo(s, &GRAPHENE_RECT_INIT(0, (float)fmax(0, bar.y - 34), (float)o->vw, (float)bar.h + 68));
-    draw_bar(cr, o);
-    cairo_destroy(cr);
-  }
-}
-
-static void dshot_view_class_init(DshotViewClass *k) { GTK_WIDGET_CLASS(k)->snapshot = dshot_view_snapshot; }
-static void dshot_view_init(DshotView *v) { (void)v; }
 
 /* ---------------------------------------------------------------- session */
 
-static void redraw(Overlay *o) { gtk_widget_queue_draw(o->view); }
+static void redraw(Overlay *o) { render(o); }
 
 static void quit(App *a) {
   if (a->loop && g_main_loop_is_running(a->loop)) g_main_loop_quit(a->loop);
@@ -657,7 +624,6 @@ static void commit_text(Overlay *o) {
   if (!o->editing) return;
   Mark *m = o->editing;
   o->editing = NULL;
-  gtk_im_context_focus_out(o->im);
   if (m->text->len) g_ptr_array_add(o->marks, m);
   else mark_free(m);
   redraw(o);
@@ -677,22 +643,12 @@ static cairo_surface_t *composed(Overlay *o) {
   int c[4];
   device_crop(o->sel, o->vw, o->vh, o->iw, o->ih, c);
   double sx = o->iw / o->vw, sy = o->ih / o->vh;
-  /* Only the selected pixels are converted from grim's RGB to cairo's xRGB. */
   cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_RGB24, c[2], c[3]);
-  const guint8 *px = g_bytes_get_data(o->pixels, NULL);
-  guint8 *dst = cairo_image_surface_get_data(out);
-  int stride = cairo_image_surface_get_stride(out);
-  for (int y = 0; y < c[3]; y++) {
-    guint32 *row = (guint32 *)(dst + (gsize)y * stride);
-    if (!o->packed_rgb) { /* BGRX is cairo's own RGB24 layout */
-      memcpy(row, px + (gsize)(c[1] + y) * o->stride + (gsize)c[0] * 4, (gsize)c[2] * 4);
-      continue;
-    }
-    const guint8 *src = px + (gsize)(c[1] + y) * o->stride + (gsize)c[0] * 3;
-    for (int x = 0; x < c[2]; x++, src += 3) row[x] = 0xff000000u | (guint32)src[0] << 16 | (guint32)src[1] << 8 | src[2];
-  }
-  cairo_surface_mark_dirty(out);
   cairo_t *cr = cairo_create(out);
+  cairo_set_source_surface(cr, o->shot, -c[0], -c[1]);
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
   cairo_translate(cr, -c[0], -c[1]);
   cairo_scale(cr, sx, sy);
   cairo_rectangle(cr, o->sel.x, o->sel.y, o->sel.w, o->sel.h);
@@ -844,16 +800,7 @@ static void activate_item(Overlay *o, int i) {
 
 static void begin_text(Overlay *o, double x, double y) {
   o->editing = mark_new(TOOL_TEXT, current_color(o->app), x, y - TEXT_PIXEL_SIZE * 0.6);
-  gtk_im_context_focus_in(o->im);
   redraw(o);
-}
-
-static void take_keyboard(Overlay *o) {
-  for (guint i = 0; i < o->app->overlays->len; i++) {
-    Overlay *x = g_ptr_array_index(o->app->overlays, i);
-    gtk_layer_set_keyboard_mode(x->window, x == o ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                                                  : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-  }
 }
 
 static Rect hover_rect(Overlay *o, double x, double y) {
@@ -863,17 +810,20 @@ static Rect hover_rect(Overlay *o, double x, double y) {
 }
 
 static void update_cursor(Overlay *o, double x, double y) {
-  const char *name = "crosshair";
+  uint32_t shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
   if (o->has_sel && !o->app->busy) {
     int h = hit_handle(o->sel, x, y, HANDLE_SIZE + 2);
     int b = bar_hit(o, x, y);
-    static const char *resize[8] = {"nw-resize", "n-resize", "ne-resize", "e-resize",
-                                    "se-resize", "s-resize", "sw-resize", "w-resize"};
-    if (b != -1) name = "default";
-    else if (h >= 0) name = resize[h];
-    else if (o->app->tool == TOOL_TEXT && rect_contains(o->sel, x, y)) name = "text";
+    static const uint32_t resize[8] = {
+      WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE,
+      WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE,
+      WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE,
+      WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE};
+    if (b != -1) shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    else if (h >= 0) shape = resize[h];
+    else if (o->app->tool == TOOL_TEXT && rect_contains(o->sel, x, y)) shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;
   }
-  gtk_widget_set_cursor_from_name(o->view, name);
+  if (W.pointer_focus == o) set_cursor(shape);
 }
 
 static void on_press(Overlay *o, guint button, double x, double y) {
@@ -1017,93 +967,582 @@ static void on_release(Overlay *o, guint button, double x, double y) {
   }
 }
 
-static gboolean on_event(GtkEventControllerLegacy *c, GdkEvent *e, gpointer data) {
-  (void)c;
-  Overlay *o = data;
-  double x, y;
-  switch (gdk_event_get_event_type(e)) {
-  case GDK_BUTTON_PRESS:
-    gdk_event_get_position(e, &x, &y);
-    on_press(o, gdk_button_event_get_button(e), x, y);
-    return TRUE;
-  case GDK_BUTTON_RELEASE:
-    gdk_event_get_position(e, &x, &y);
-    on_release(o, gdk_button_event_get_button(e), x, y);
-    return TRUE;
-  case GDK_MOTION_NOTIFY:
-    gdk_event_get_position(e, &x, &y);
-    on_motion(o, x, y);
-    return TRUE;
-  case GDK_ENTER_NOTIFY:
-    if (gdk_event_get_position(e, &x, &y)) on_motion(o, x, y);
-    if (!o->app->owner || o->app->owner == o) take_keyboard(o);
-    return FALSE;
-  case GDK_LEAVE_NOTIFY:
-    if (!o->has_sel && !o->pressing) {
-      o->hover = (Rect){0};
-      redraw(o);
+
+/* ---------------------------------------------------------------- drawing */
+
+static void dim(cairo_t *cr, Overlay *o, Rect lit) {
+  cairo_set_source_rgba(cr, 0, 0, 0, DIM_ALPHA);
+  if (rect_empty(lit)) {
+    cairo_rectangle(cr, 0, 0, o->vw, o->vh);
+  } else {
+    double x0 = lit.x, y0 = lit.y, x1 = lit.x + lit.w, y1 = lit.y + lit.h;
+    cairo_rectangle(cr, 0, 0, o->vw, y0);
+    cairo_rectangle(cr, 0, y1, o->vw, o->vh - y1);
+    cairo_rectangle(cr, 0, y0, x0, y1 - y0);
+    cairo_rectangle(cr, x1, y0, o->vw - x1, y1 - y0);
+  }
+  cairo_fill(cr);
+}
+
+/* A border drawn just outside `r`, so it never covers captured pixels. */
+static void outline(cairo_t *cr, Rect r, Rgb c, double width) {
+  set_rgb(cr, c, 1);
+  cairo_set_line_width(cr, width);
+  cairo_rectangle(cr, r.x - width / 2, r.y - width / 2, r.w + width, r.h + width);
+  cairo_stroke(cr);
+}
+
+static void size_badge(cairo_t *cr, Overlay *o, Rect r) {
+  int crop[4];
+  device_crop(r, o->vw, o->vh, o->iw, o->ih, crop);
+  char text[64];
+  if (o->app->busy && o->app->busy_text) g_strlcpy(text, o->app->busy_text, sizeof text);
+  else g_snprintf(text, sizeof text, "%d × %d", crop[2], crop[3]);
+  double y = r.y - 4 >= 26 ? r.y - 4 : r.y + 4 + 24;
+  label(cr, &o->app->theme, text, r.x, y, true, o->vw);
+}
+
+static void paint(cairo_t *cr, Overlay *o) {
+  Theme *t = &o->app->theme;
+  /* The frozen frame, pixel for pixel when the buffer matches the capture. */
+  cairo_save(cr);
+  cairo_scale(cr, o->vw / o->iw, o->vh / o->ih);
+  cairo_set_source_surface(cr, o->shot, 0, 0);
+  int bw = (int)lround(o->vw * o->scale);
+  cairo_pattern_set_filter(cairo_get_source(cr), bw == o->iw ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_GOOD);
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_paint(cr);
+  cairo_restore(cr);
+
+  if (!o->has_sel) {
+    Rect lit = rect_empty(o->hover) ? (Rect){0} : o->hover;
+    dim(cr, o, lit);
+    if (!rect_empty(lit)) {
+      outline(cr, lit, t->accent, 2);
+      size_badge(cr, o, lit);
     }
-    return FALSE;
-  default:
-    return FALSE;
+    return;
   }
+
+  Rect sel = o->sel;
+  dim(cr, o, sel);
+  if (o->marks->len || o->active || o->editing) {
+    cairo_save(cr);
+    cairo_rectangle(cr, sel.x, sel.y, sel.w, sel.h);
+    cairo_clip(cr);
+    for (guint i = 0; i < o->marks->len; i++) draw_mark(cr, g_ptr_array_index(o->marks, i), false);
+    if (o->active) draw_mark(cr, o->active, false);
+    if (o->editing) draw_mark(cr, o->editing, true);
+    cairo_restore(cr);
+  }
+  outline(cr, sel, t->accent, 1.5);
+  if (!o->selecting) {
+    double c[16];
+    handle_centers(sel, c);
+    for (int i = 0; i < 8; i++) {
+      double hx = c[2 * i] - HANDLE_SIZE / 2, hy = c[2 * i + 1] - HANDLE_SIZE / 2;
+      set_rgb(cr, t->accent, 1);
+      cairo_rectangle(cr, hx - 1, hy - 1, HANDLE_SIZE + 2, HANDLE_SIZE + 2);
+      cairo_fill(cr);
+      set_rgb(cr, t->background, 1);
+      cairo_rectangle(cr, hx + 1, hy + 1, HANDLE_SIZE - 2, HANDLE_SIZE - 2);
+      cairo_fill(cr);
+    }
+  }
+  size_badge(cr, o, sel);
+  if (bar_visible(o)) draw_bar(cr, o);
 }
 
-static void on_im_commit(GtkIMContext *im, const char *text, gpointer data) {
-  (void)im;
+/* ---------------------------------------------------------------- wayland: buffers and frames */
+
+static void buffer_release(void *data, struct wl_buffer *wb) {
+  (void)wb;
+  Buffer *b = data;
+  b->busy = false;
+  Overlay *o = b->owner;
+  if (o->dirty && !o->frame_pending) render(o);
+}
+static const struct wl_buffer_listener buffer_listener = {buffer_release};
+
+static void buffer_free(Buffer *b) {
+  if (b->cs) cairo_surface_destroy(b->cs);
+  if (b->wl) wl_buffer_destroy(b->wl);
+  if (b->data) munmap(b->data, b->size);
+  Overlay *owner = b->owner;
+  memset(b, 0, sizeof *b);
+  b->owner = owner;
+}
+
+static bool buffer_alloc(Buffer *b, int w, int h) {
+  b->w = w;
+  b->h = h;
+  b->stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, w);
+  b->size = (size_t)b->stride * h;
+  int fd = memfd_create("dshot-buffer", MFD_CLOEXEC);
+  if (fd < 0) return false;
+  if (ftruncate(fd, (off_t)b->size) < 0) {
+    close(fd);
+    return false;
+  }
+  b->data = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (b->data == MAP_FAILED) {
+    b->data = NULL;
+    close(fd);
+    return false;
+  }
+  struct wl_shm_pool *pool = wl_shm_create_pool(W.shm, fd, (int32_t)b->size);
+  b->wl = wl_shm_pool_create_buffer(pool, 0, w, h, b->stride, WL_SHM_FORMAT_XRGB8888);
+  wl_shm_pool_destroy(pool);
+  close(fd);
+  wl_buffer_add_listener(b->wl, &buffer_listener, b);
+  b->cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_RGB24, w, h, b->stride);
+  return true;
+}
+
+static Buffer *buffer_get(Overlay *o, int w, int h) {
+  for (int i = 0; i < 2; i++) {
+    Buffer *b = &o->bufs[i];
+    if (b->busy) continue;
+    if (b->wl && (b->w != w || b->h != h)) buffer_free(b);
+    if (!b->wl && !buffer_alloc(b, w, h)) return NULL;
+    return b;
+  }
+  return NULL; /* both with the compositor: drawn again on release */
+}
+
+static void frame_done(void *data, struct wl_callback *cb, uint32_t t) {
+  (void)t;
+  wl_callback_destroy(cb);
   Overlay *o = data;
-  Overlay *t = o->app->owner ? o->app->owner : o;
-  if (!t->editing) return;
-  for (const char *p = text; *p; p = g_utf8_next_char(p)) {
-    gunichar ch = g_utf8_get_char(p);
-    if (g_unichar_isprint(ch)) g_string_append_unichar(t->editing->text, ch);
+  o->frame_pending = false;
+  if (o->dirty) render(o);
+}
+static const struct wl_callback_listener frame_listener = {frame_done};
+
+static void render(Overlay *o) {
+  o->dirty = true;
+  if (!o->configured || !o->shot || o->frame_pending) return;
+  int bw = (int)lround(o->vw * o->scale), bh = (int)lround(o->vh * o->scale);
+  Buffer *b = buffer_get(o, bw, bh);
+  if (!b) return;
+  cairo_t *cr = cairo_create(b->cs);
+  cairo_scale(cr, bw / o->vw, bh / o->vh);
+  paint(cr, o);
+  cairo_destroy(cr);
+  cairo_surface_flush(b->cs);
+  wl_surface_attach(o->surface, b->wl, 0, 0);
+  wl_surface_damage_buffer(o->surface, 0, 0, bw, bh);
+  struct wl_callback *cb = wl_surface_frame(o->surface);
+  wl_callback_add_listener(cb, &frame_listener, o);
+  wl_surface_commit(o->surface);
+  b->busy = true;
+  o->frame_pending = true;
+  o->dirty = false;
+  if (!o->mapped) {
+    o->mapped = true;
+    mark_time("overlay mapped");
   }
-  redraw(t);
 }
 
-static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
-  (void)c;
-  (void)keycode;
-  Overlay *self = data;
-  App *a = self->app;
-  Overlay *o = a->owner ? a->owner : self;
-  if (keyval == GDK_KEY_Escape) {
+/* ---------------------------------------------------------------- wayland: surfaces */
+
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+  Overlay *o = data;
+  zwlr_layer_surface_v1_ack_configure(l, serial);
+  if (w > 0 && h > 0) {
+    o->vw = w;
+    o->vh = h;
+  }
+  if (o->viewport) wp_viewport_set_destination(o->viewport, (int)o->vw, (int)o->vh);
+  o->configured = true;
+  render(o);
+}
+static void layer_closed(void *data, struct zwlr_layer_surface_v1 *l) {
+  (void)l;
+  quit(((Overlay *)data)->app);
+}
+static const struct zwlr_layer_surface_v1_listener layer_listener = {layer_configure, layer_closed};
+
+static void preferred_scale(void *data, struct wp_fractional_scale_v1 *f, uint32_t scale) {
+  (void)f;
+  Overlay *o = data;
+  double s = scale / 120.0;
+  if (s > 0 && fabs(s - o->scale) > 1e-6) {
+    o->scale = s;
+    render(o);
+  }
+}
+static const struct wp_fractional_scale_v1_listener fractional_listener = {preferred_scale};
+
+static void create_surface(Overlay *o) {
+  o->surface = wl_compositor_create_surface(W.compositor);
+  if (W.viewporter && W.fractional) {
+    o->viewport = wp_viewporter_get_viewport(W.viewporter, o->surface);
+    o->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(W.fractional, o->surface);
+    wp_fractional_scale_v1_add_listener(o->fractional, &fractional_listener, o);
+  }
+  o->layer = zwlr_layer_shell_v1_get_layer_surface(W.layer_shell, o->surface, o->output,
+                                                   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "dshot");
+  zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o);
+  zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+  zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1); /* cover the bar too */
+  zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, o->focused ? 1 : 0);
+  o->kb_exclusive = o->focused;
+  /* No buffer yet: the surface is not shown until the frame is captured and drawn. */
+  wl_surface_commit(o->surface);
+}
+
+static void destroy_surface(Overlay *o) {
+  for (int i = 0; i < 2; i++) buffer_free(&o->bufs[i]);
+  if (o->layer) zwlr_layer_surface_v1_destroy(o->layer);
+  if (o->fractional) wp_fractional_scale_v1_destroy(o->fractional);
+  if (o->viewport) wp_viewport_destroy(o->viewport);
+  if (o->surface) wl_surface_destroy(o->surface);
+  o->layer = NULL;
+  o->fractional = NULL;
+  o->viewport = NULL;
+  o->surface = NULL;
+}
+
+static Overlay *overlay_for(struct wl_surface *s) {
+  if (!APP || !s) return NULL;
+  for (guint i = 0; i < APP->overlays->len; i++) {
+    Overlay *o = g_ptr_array_index(APP->overlays, i);
+    if (o->surface == s) return o;
+  }
+  return NULL;
+}
+
+/* ---------------------------------------------------------------- wayland: pointer */
+
+static void set_cursor(uint32_t shape) {
+  if (!W.cursor_device || !W.pointer_serial || shape == W.cursor_shape) return;
+  wp_cursor_shape_device_v1_set_shape(W.cursor_device, W.pointer_serial, shape);
+  W.cursor_shape = shape;
+}
+
+static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+  (void)d; (void)p;
+  W.pointer_serial = serial;
+  W.cursor_shape = 0; /* the compositor forgets it on enter */
+  W.pointer_focus = overlay_for(s);
+  W.px = wl_fixed_to_double(x);
+  W.py = wl_fixed_to_double(y);
+  Overlay *o = W.pointer_focus;
+  if (!o) return;
+  set_cursor(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR);
+  on_motion(o, W.px, W.py);
+  if (!o->app->owner || o->app->owner == o) take_keyboard(o);
+}
+static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+  (void)d; (void)p; (void)serial;
+  Overlay *o = overlay_for(s);
+  if (o && !o->has_sel && !o->pressing) {
+    o->hover = (Rect){0};
+    render(o);
+  }
+  W.pointer_focus = NULL;
+}
+static void p_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+  (void)d; (void)p; (void)time;
+  W.px = wl_fixed_to_double(x);
+  W.py = wl_fixed_to_double(y);
+  if (W.pointer_focus) on_motion(W.pointer_focus, W.px, W.py);
+}
+static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+  (void)d; (void)p; (void)serial; (void)time;
+  Overlay *o = W.pointer_focus;
+  if (!o) return;
+  guint b = button == BTN_LEFT ? 1 : button == BTN_MIDDLE ? 2 : button == BTN_RIGHT ? 3 : 0;
+  if (!b) return;
+  if (state == WL_POINTER_BUTTON_STATE_PRESSED) on_press(o, b, W.px, W.py);
+  else on_release(o, b, W.px, W.py);
+}
+static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static void p_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void p_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void p_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void p_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static void p_axis_value120(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static void p_axis_dir(void *d, struct wl_pointer *p, uint32_t a, uint32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static void p_warp(void *d, struct wl_pointer *p, wl_fixed_t x, wl_fixed_t y) { (void)d; (void)p; (void)x; (void)y; }
+static const struct wl_pointer_listener pointer_listener = {
+  p_enter, p_leave, p_motion, p_button, p_axis, p_frame, p_axis_source, p_axis_stop, p_axis_discrete, p_axis_value120, p_axis_dir,
+#ifdef WL_POINTER_WARP_SINCE_VERSION
+  p_warp,
+#endif
+};
+
+/* ---------------------------------------------------------------- wayland: keyboard */
+
+static void handle_key(xkb_keysym_t sym, const char *utf8) {
+  App *a = APP;
+  if (!a || !a->overlays->len) return;
+  Overlay *o = a->owner ? a->owner : W.kb_focus ? W.kb_focus : g_ptr_array_index(a->overlays, 0);
+  if (sym == XKB_KEY_Escape) {
     if (o->editing) commit_text(o);
     else quit(a);
-    return TRUE;
+    return;
   }
-  if (a->busy) return TRUE;
-  bool ctrl = state & GDK_CONTROL_MASK;
-  guint k = gdk_keyval_to_lower(keyval);
+  if (a->busy) return;
+  bool ctrl = W.state && xkb_state_mod_name_is_active(W.state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+  xkb_keysym_t k = xkb_keysym_to_lower(sym);
   if (ctrl) {
-    if (!o->has_sel || o->selecting) return TRUE;
-    if (k == GDK_KEY_c) copy_image(o);
-    else if (k == GDK_KEY_s) save_image(o);
-    else if (k == GDK_KEY_z) undo(o);
-    return TRUE;
+    if (!o->has_sel || o->selecting) return;
+    if (k == XKB_KEY_c) copy_image(o);
+    else if (k == XKB_KEY_s) save_image(o);
+    else if (k == XKB_KEY_z) undo(o);
+    return;
   }
   if (o->editing) {
-    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) g_string_append_c(o->editing->text, '\n');
-    else if (keyval == GDK_KEY_BackSpace && o->editing->text->len) {
-      const char *start = o->editing->text->str;
-      const char *prev = g_utf8_find_prev_char(start, start + o->editing->text->len);
-      g_string_truncate(o->editing->text, prev ? (gsize)(prev - start) : 0);
-    } else return FALSE; /* printable keys reach the input method's "commit" */
-    redraw(o);
-    return TRUE;
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+      g_string_append_c(o->editing->text, '\n');
+    } else if (sym == XKB_KEY_BackSpace) {
+      if (o->editing->text->len) {
+        const char *start = o->editing->text->str;
+        const char *prev = g_utf8_find_prev_char(start, start + o->editing->text->len);
+        g_string_truncate(o->editing->text, prev ? (gsize)(prev - start) : 0);
+      }
+    } else if (utf8 && *utf8 && g_utf8_validate(utf8, -1, NULL)) {
+      for (const char *p = utf8; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (g_unichar_isprint(ch)) g_string_append_unichar(o->editing->text, ch);
+      }
+    } else {
+      return;
+    }
+    render(o);
+    return;
   }
-  if (!o->has_sel || o->selecting) return FALSE;
+  if (!o->has_sel || o->selecting) return;
   switch (k) {
-  case GDK_KEY_Return: case GDK_KEY_KP_Enter: copy_image(o); return TRUE;
-  case GDK_KEY_r: set_tool(o, TOOL_RECT); return TRUE;
-  case GDK_KEY_a: set_tool(o, TOOL_ARROW); return TRUE;
-  case GDK_KEY_p: case GDK_KEY_f: set_tool(o, TOOL_PEN); return TRUE;
-  case GDK_KEY_t: set_tool(o, TOOL_TEXT); return TRUE;
-  case GDK_KEY_c: next_color(o); return TRUE;
-  case GDK_KEY_o: extract_text(o); return TRUE;
-  default: return FALSE;
+  case XKB_KEY_Return: case XKB_KEY_KP_Enter: copy_image(o); break;
+  case XKB_KEY_r: set_tool(o, TOOL_RECT); break;
+  case XKB_KEY_a: set_tool(o, TOOL_ARROW); break;
+  case XKB_KEY_p: case XKB_KEY_f: set_tool(o, TOOL_PEN); break;
+  case XKB_KEY_t: set_tool(o, TOOL_TEXT); break;
+  case XKB_KEY_c: next_color(o); break;
+  case XKB_KEY_o: extract_text(o); break;
+  default: break;
   }
 }
+
+/* One key press through the keymap and the compose table (dead keys: ´ + e = é). */
+static void process_key(uint32_t code) {
+  xkb_keysym_t sym = xkb_state_key_get_one_sym(W.state, code);
+  char buf[64] = {0};
+  if (W.compose && sym != XKB_KEY_NoSymbol && xkb_compose_state_feed(W.compose, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
+    switch (xkb_compose_state_get_status(W.compose)) {
+    case XKB_COMPOSE_COMPOSING:
+      return;
+    case XKB_COMPOSE_COMPOSED:
+      xkb_compose_state_get_utf8(W.compose, buf, sizeof buf);
+      sym = xkb_compose_state_get_one_sym(W.compose);
+      xkb_compose_state_reset(W.compose);
+      handle_key(sym, buf);
+      return;
+    case XKB_COMPOSE_CANCELLED:
+      xkb_compose_state_reset(W.compose);
+      return;
+    case XKB_COMPOSE_NOTHING:
+      break;
+    }
+  }
+  xkb_state_key_get_utf8(W.state, code, buf, sizeof buf);
+  handle_key(sym, buf);
+}
+
+static void stop_repeat(void) {
+  if (W.repeat_source) g_source_remove(W.repeat_source);
+  W.repeat_source = 0;
+  W.repeat_key = 0;
+}
+
+static gboolean repeat_tick(gpointer data) {
+  (void)data;
+  if (!W.repeat_key || !W.state) return G_SOURCE_REMOVE;
+  process_key(W.repeat_key);
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean repeat_start(gpointer data) {
+  (void)data;
+  if (!W.repeat_key) return G_SOURCE_REMOVE;
+  process_key(W.repeat_key);
+  W.repeat_source = g_timeout_add(MAX(1, 1000 / W.repeat_rate), repeat_tick, NULL);
+  return G_SOURCE_REMOVE;
+}
+
+static void k_keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
+  (void)d; (void)k;
+  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+    close(fd);
+    return;
+  }
+  char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (map == MAP_FAILED) return;
+  struct xkb_keymap *km = xkb_keymap_new_from_string(W.xkb, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  munmap(map, size);
+  if (!km) return;
+  if (W.state) xkb_state_unref(W.state);
+  if (W.keymap) xkb_keymap_unref(W.keymap);
+  W.keymap = km;
+  W.state = xkb_state_new(km);
+}
+static void k_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {
+  (void)d; (void)k; (void)serial; (void)keys;
+  W.kb_focus = overlay_for(s);
+}
+static void k_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
+  (void)d; (void)k; (void)serial; (void)s;
+  stop_repeat();
+}
+static void k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+  (void)d; (void)k; (void)serial; (void)time;
+  if (!W.state) return;
+  uint32_t code = key + 8;
+  if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+    if (W.repeat_key == code) stop_repeat();
+    return;
+  }
+  stop_repeat();
+  process_key(code);
+  if (W.repeat_rate > 0 && xkb_keymap_key_repeats(W.keymap, code)) {
+    W.repeat_key = code;
+    W.repeat_source = g_timeout_add(MAX(1, W.repeat_delay), repeat_start, NULL);
+  }
+}
+static void k_modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
+  (void)d; (void)k; (void)serial;
+  if (W.state) xkb_state_update_mask(W.state, dep, lat, lock, 0, 0, group);
+}
+static void k_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
+  (void)d; (void)k;
+  W.repeat_rate = rate;
+  W.repeat_delay = delay;
+}
+static const struct wl_keyboard_listener keyboard_listener = {k_keymap, k_enter, k_leave, k_key, k_modifiers, k_repeat};
+
+static void take_keyboard(Overlay *o) {
+  for (guint i = 0; i < o->app->overlays->len; i++) {
+    Overlay *x = g_ptr_array_index(o->app->overlays, i);
+    bool want = x == o;
+    if (x->kb_exclusive == want || !x->layer) continue;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(x->layer, want ? 1 : 0);
+    wl_surface_commit(x->surface);
+    x->kb_exclusive = want;
+  }
+}
+
+/* ---------------------------------------------------------------- wayland: globals */
+
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+  (void)d;
+  if ((caps & WL_SEAT_CAPABILITY_POINTER) && !W.pointer) {
+    W.pointer = wl_seat_get_pointer(s);
+    wl_pointer_add_listener(W.pointer, &pointer_listener, NULL);
+    if (W.cursor_manager) W.cursor_device = wp_cursor_shape_manager_v1_get_pointer(W.cursor_manager, W.pointer);
+  }
+  if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !W.keyboard) {
+    W.keyboard = wl_seat_get_keyboard(s);
+    wl_keyboard_add_listener(W.keyboard, &keyboard_listener, NULL);
+  }
+}
+static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
+static const struct wl_seat_listener seat_listener = {seat_caps, seat_name};
+
+static void o_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp,
+                       const char *make, const char *model, int32_t t) {
+  (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sp; (void)make; (void)model; (void)t;
+}
+static void o_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) { (void)d; (void)o; (void)f; (void)w; (void)h; (void)r; }
+static void o_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void o_scale(void *d, struct wl_output *o, int32_t s) { (void)d; (void)o; (void)s; }
+static void o_name(void *d, struct wl_output *o, const char *name) {
+  (void)o;
+  Output *out = d;
+  g_free(out->name);
+  out->name = g_strdup(name);
+}
+static void o_description(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
+static const struct wl_output_listener output_listener = {o_geometry, o_mode, o_done, o_scale, o_name, o_description};
+
+static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version) {
+  (void)d;
+  if (!strcmp(iface, wl_compositor_interface.name)) {
+    W.compositor = wl_registry_bind(r, name, &wl_compositor_interface, MIN(version, 4));
+  } else if (!strcmp(iface, wl_shm_interface.name)) {
+    W.shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+  } else if (!strcmp(iface, wl_seat_interface.name) && !W.seat) {
+    W.seat = wl_registry_bind(r, name, &wl_seat_interface, MIN(version, 7));
+    wl_seat_add_listener(W.seat, &seat_listener, NULL);
+  } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
+    W.layer_shell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, MIN(version, 4));
+  } else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) {
+    W.cursor_manager = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
+  } else if (!strcmp(iface, wp_viewporter_interface.name)) {
+    W.viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+  } else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) {
+    W.fractional = wl_registry_bind(r, name, &wp_fractional_scale_manager_v1_interface, 1);
+  } else if (!strcmp(iface, wl_output_interface.name) && version >= 4) {
+    Output *out = g_new0(Output, 1);
+    out->output = wl_registry_bind(r, name, &wl_output_interface, 4);
+    wl_output_add_listener(out->output, &output_listener, out);
+    g_ptr_array_add(W.outputs, out);
+  }
+}
+static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener registry_listener = {reg_global, reg_remove};
+
+/* The Wayland connection as a GLib event source, so OCR, timers and signals share one loop. */
+typedef struct {
+  GSource source;
+  gpointer tag;
+  bool reading;
+} WlSource;
+
+static gboolean wl_prepare(GSource *s, gint *timeout) {
+  WlSource *w = (WlSource *)s;
+  *timeout = -1;
+  if (w->reading) return FALSE;
+  if (wl_display_prepare_read(W.display) != 0) return TRUE; /* events already queued */
+  w->reading = true;
+  wl_display_flush(W.display);
+  return FALSE;
+}
+static gboolean wl_check(GSource *s) {
+  WlSource *w = (WlSource *)s;
+  GIOCondition rev = g_source_query_unix_fd(s, w->tag);
+  if (w->reading) {
+    w->reading = false;
+    if (rev & G_IO_IN) {
+      if (wl_display_read_events(W.display) < 0) return TRUE;
+    } else {
+      wl_display_cancel_read(W.display);
+    }
+  }
+  return (rev & (G_IO_IN | G_IO_ERR | G_IO_HUP)) != 0;
+}
+static gboolean wl_dispatch(GSource *s, GSourceFunc cb, gpointer data) {
+  (void)s; (void)cb; (void)data;
+  if (wl_display_dispatch_pending(W.display) < 0 || wl_display_get_error(W.display)) {
+    if (APP) quit(APP);
+    return G_SOURCE_REMOVE;
+  }
+  wl_display_flush(W.display);
+  return G_SOURCE_CONTINUE;
+}
+static GSourceFuncs wl_source_funcs = {wl_prepare, wl_check, wl_dispatch, NULL, NULL, NULL};
+
+static void attach_wayland_source(void) {
+  GSource *s = g_source_new(&wl_source_funcs, sizeof(WlSource));
+  ((WlSource *)s)->tag = g_source_add_unix_fd(s, wl_display_get_fd(W.display), G_IO_IN | G_IO_ERR | G_IO_HUP);
+  g_source_attach(s, NULL);
+  g_source_unref(s);
+}
+
 
 /* ---------------------------------------------------------------- capture */
 
@@ -1113,6 +1552,7 @@ typedef struct {
   gint64 active_ws, special_ws;
   bool focused, dpms_off;
   int transform;
+  double scale;
 } HyprMon;
 
 static bool any_focused_monitor(GArray *mons);
@@ -1130,6 +1570,7 @@ static GArray *hypr_monitors(void) {
     h.x = (double)obj_int(m, "x");
     h.y = (double)obj_int(m, "y");
     double scale = json_object_get_double_member_with_default(m, "scale", 1);
+    h.scale = scale;
     monitor_logical_size((int)obj_int(m, "width"), (int)obj_int(m, "height"), scale, (int)obj_int(m, "transform"), &h.w, &h.h);
     h.active_ws = nested_id(m, "activeWorkspace");
     h.special_ws = nested_id(m, "specialWorkspace");
@@ -1173,8 +1614,29 @@ static void load_windows(Overlay *o, HyprMon *hm, JsonArray *clients) {
   o->wins = (WinInfo *)g_array_free(wins, FALSE);
 }
 
-/* grim is started for every monitor before GTK starts, so the frames are taken before anything
- * is shown and the capture overlaps GTK's own startup. Raw PPM: no compression either side. */
+/* Undoes a wl_output rotation (1 = 90, 2 = 180, 3 = 270 degrees) if the compositor ever
+ * delivers a rotated monitor in panel orientation (Hyprland already delivers it upright). */
+static cairo_surface_t *upright(cairo_surface_t *raw, uint32_t transform) {
+  int w = cairo_image_surface_get_width(raw), h = cairo_image_surface_get_height(raw);
+  bool swap = transform % 2 == 1;
+  cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_RGB24, swap ? h : w, swap ? w : h);
+  cairo_t *cr = cairo_create(out);
+  double angle = transform * G_PI / 2;
+  int ow = cairo_image_surface_get_width(out), oh = cairo_image_surface_get_height(out);
+  cairo_translate(cr, ow / 2.0, oh / 2.0);
+  cairo_rotate(cr, angle);
+  cairo_translate(cr, -w / 2.0, -h / 2.0);
+  cairo_set_source_surface(cr, raw, 0, 0);
+  cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_paint(cr);
+  cairo_destroy(cr);
+  cairo_surface_flush(out);
+  return out;
+}
+
+/* grim: the fallback for flipped monitors or when the compositor gives no frame in time.
+ * Raw PPM: no compression either side. */
 static GSubprocess *grim_start(const char *name) {
   const char *argv[] = {"grim", "-o", name, "-t", "ppm", "-", NULL};
   return g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
@@ -1194,51 +1656,6 @@ static GBytes *grim_finish(GSubprocess *p, int *w, int *h, GError **error) {
     return NULL;
   }
   return g_bytes_new_from_bytes(ppm, (gsize)off + 1, (gsize)*w * *h * 3);
-}
-
-static void on_map(GtkWidget *w, gpointer data) {
-  (void)w;
-  (void)data;
-  if (g_getenv("DSHOT_TIMING")) g_print("timing: overlay mapped after %.0f ms\n", (g_get_monotonic_time() - start_time) / 1000.0);
-}
-
-static void build_window(Overlay *o) {
-  App *a = o->app;
-  o->window = GTK_WINDOW(gtk_window_new());
-  gtk_window_set_title(o->window, "dshot");
-  gtk_window_set_decorated(o->window, FALSE);
-  gtk_layer_init_for_window(o->window);
-  gtk_layer_set_namespace(o->window, "dshot");
-  gtk_layer_set_layer(o->window, GTK_LAYER_SHELL_LAYER_OVERLAY);
-  gtk_layer_set_monitor(o->window, o->gmon);
-  for (int e = 0; e < GTK_LAYER_SHELL_EDGE_ENTRY_NUMBER; e++) gtk_layer_set_anchor(o->window, e, TRUE);
-  gtk_layer_set_exclusive_zone(o->window, -1); /* cover the bar too */
-  gtk_layer_set_keyboard_mode(o->window, o->focused ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                                                    : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-  gtk_window_set_default_size(o->window, (int)o->vw, (int)o->vh);
-
-  DshotView *v = g_object_new(DSHOT_TYPE_VIEW, NULL);
-  v->overlay = o;
-  o->view = GTK_WIDGET(v);
-  gtk_widget_set_focusable(o->view, TRUE);
-  gtk_widget_set_cursor_from_name(o->view, "crosshair");
-  gtk_window_set_child(o->window, o->view);
-
-  GtkEventController *legacy = gtk_event_controller_legacy_new();
-  g_signal_connect(legacy, "event", G_CALLBACK(on_event), o);
-  gtk_widget_add_controller(o->view, legacy);
-
-  o->im = gtk_im_multicontext_new();
-  gtk_im_context_set_client_widget(o->im, o->view);
-  g_signal_connect(o->im, "commit", G_CALLBACK(on_im_commit), o);
-  GtkEventController *keys = gtk_event_controller_key_new();
-  gtk_event_controller_key_set_im_context(GTK_EVENT_CONTROLLER_KEY(keys), o->im);
-  g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), o);
-  gtk_widget_add_controller(GTK_WIDGET(o->window), keys);
-
-  g_signal_connect_swapped(o->window, "close-request", G_CALLBACK(quit), a);
-  g_signal_connect(o->window, "map", G_CALLBACK(on_map), NULL);
-  gtk_widget_realize(GTK_WIDGET(o->window)); /* starts the renderer now; presented later */
 }
 
 /* ---------------------------------------------------------------- single instance */
@@ -1295,6 +1712,19 @@ static gboolean selftest(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
+static gboolean warm_fonts(gpointer data) {
+  App *a = data;
+  cairo_surface_t *warm = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 64, 32);
+  cairo_t *cr = cairo_create(warm);
+  label(cr, &a->theme, "0 × 0", 0, 30, true, 64);
+  PangoLayout *l = text_layout(cr, "a");
+  g_object_unref(l);
+  cairo_destroy(cr);
+  cairo_surface_destroy(warm);
+  mark_time("fonts loaded");
+  return G_SOURCE_REMOVE;
+}
+
 static gboolean on_signal(gpointer data) {
   quit(data);
   return G_SOURCE_REMOVE;
@@ -1319,11 +1749,11 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!acquire_lock()) return 0;
+  setlocale(LC_ALL, "");
 
-  /* Read every monitor before GTK maps anything, so the overlay never sees itself. */
   g_autoptr(GArray) hmons = hypr_monitors();
   if (hmons->len == 0) {
-    g_printerr("dshot-omarchy: hyprctl no devolvió monitores.\n");
+    g_printerr("dshot-omarchy: Hyprland no devolvió monitores.\n");
     return 1;
   }
   bool any_on = false;
@@ -1332,91 +1762,106 @@ int main(int argc, char **argv) {
     g_printerr("dshot-omarchy: las pantallas están apagadas.\n");
     return 1;
   }
-  g_autoptr(JsonNode) clients = hyprctl_json("clients");
-  mark_time("hyprland ipc");
-  JsonArray *carr = clients && JSON_NODE_HOLDS_ARRAY(clients) ? json_node_get_array(clients) : NULL;
 
-  gtk_init();
-  mark_time("gtk_init");
-  if (!gtk_layer_is_supported()) {
-    g_printerr("dshot-omarchy: el compositor no soporta layer-shell.\n");
+  W.outputs = g_ptr_array_new();
+  W.display = wl_display_connect(NULL);
+  if (!W.display) {
+    g_printerr("dshot-omarchy: no hay conexión con Wayland.\n");
+    return 1;
+  }
+  W.registry = wl_display_get_registry(W.display);
+  wl_registry_add_listener(W.registry, &registry_listener, NULL);
+  wl_display_roundtrip(W.display); /* globals */
+  wl_display_roundtrip(W.display); /* output names, seat capabilities */
+  if (!W.compositor || !W.shm || !W.layer_shell) {
+    g_printerr("dshot-omarchy: el compositor no ofrece layer-shell.\n");
+    return 1;
+  }
+  mark_time("wayland");
+
+  /* Like Omasnap, only the monitor you are working on (DSHOT_ALL_MONITORS=1 for all). */
+  bool all_monitors = g_strcmp0(g_getenv("DSHOT_ALL_MONITORS"), "1") == 0;
+  bool have_focused = any_focused_monitor(hmons);
+  GPtrArray *chosen = g_ptr_array_new();  /* HyprMon* */
+  GPtrArray *wl_outs = g_ptr_array_new(); /* struct wl_output* paired with `chosen` */
+  for (guint j = 0; j < hmons->len; j++) {
+    HyprMon *hm = &g_array_index(hmons, HyprMon, j);
+    if (hm->dpms_off || (!all_monitors && have_focused && !hm->focused)) continue;
+    for (guint k = 0; k < W.outputs->len; k++) {
+      Output *out = g_ptr_array_index(W.outputs, k);
+      if (out->name && !strcmp(out->name, hm->name)) {
+        g_ptr_array_add(chosen, hm);
+        g_ptr_array_add(wl_outs, out->output);
+      }
+    }
+  }
+  guint n = chosen->len;
+  if (n == 0) {
+    g_printerr("dshot-omarchy: no se encontró el monitor activo.\n");
     return 1;
   }
 
-  App app = {0};
-  app.overlays = g_ptr_array_new();
-  load_theme(&app.theme);
-
-  /* Pair GTK's monitors with Hyprland's by connector name. */
-  GdkDisplay *display = gdk_display_get_default();
-  GListModel *gmons = gdk_display_get_monitors(display);
-  guint ng = g_list_model_get_n_items(gmons);
-  GdkMonitor **gm_list = g_new0(GdkMonitor *, ng);
-  HyprMon **hm_list = g_new0(HyprMon *, ng);
-  guint n = 0;
-  for (guint i = 0; i < ng; i++) {
-    GdkMonitor *gm = g_list_model_get_item(gmons, i);
-    const char *conn = gdk_monitor_get_connector(gm);
-    HyprMon *hm = NULL;
-    for (guint j = 0; j < hmons->len; j++)
-      if (conn && !strcmp(g_array_index(hmons, HyprMon, j).name, conn)) hm = &g_array_index(hmons, HyprMon, j);
-    /* Like Omasnap, only the monitor you are working on (DSHOT_ALL_MONITORS=1 for all):
-     * capturing an idle second monitor makes the overlay wait for it. */
-    bool all_monitors = g_strcmp0(g_getenv("DSHOT_ALL_MONITORS"), "1") == 0;
-    if (!hm || (!all_monitors && !hm->focused && any_focused_monitor(hmons))) {
-      g_object_unref(gm);
-      continue;
-    }
-    gm_list[n] = gm;
-    hm_list[n++] = hm;
-  }
-  /* The frames are requested now and taken by the compositor before any of our windows is
-   * mapped, so the overlay never sees itself. While the compositor works, the windows are built
-   * and realized (GTK's renderer starts up), but only presented once the frames are in. */
-  Frame *frames = g_new0(Frame, n ? n : 1);
-  GdkMonitor **ext_list = g_new0(GdkMonitor *, n ? n : 1);
+  /* The frames are requested before any surface of ours has content, so the overlay never sees
+   * itself. While the compositor works, everything else is prepared. */
+  struct wl_output **ext = g_new0(struct wl_output *, n);
   for (guint i = 0; i < n; i++)
-    ext_list[i] = hm_list[i]->transform == 0 && !hm_list[i]->dpms_off ? gm_list[i] : NULL; /* rotated: grim */
-  Capture *cap = g_getenv("DSHOT_GRIM") ? NULL : capture_begin(display, ext_list, n);
-  g_free(ext_list);
+    ext[i] = ((HyprMon *)g_ptr_array_index(chosen, i))->transform <= 3 ? g_ptr_array_index(wl_outs, i) : NULL;
+  Capture *cap = g_getenv("DSHOT_GRIM") ? NULL : capture_begin(W.display, ext, n);
+  g_free(ext);
   mark_time("capture requested");
 
+  App app = {0};
+  APP = &app;
+  app.overlays = g_ptr_array_new();
+  load_theme(&app.theme);
+  g_autoptr(JsonNode) clients = hyprctl_json("clients");
+  JsonArray *carr = clients && JSON_NODE_HOLDS_ARRAY(clients) ? json_node_get_array(clients) : NULL;
+  mark_time("theme + windows list");
+
   for (guint i = 0; i < n; i++) {
-    GdkMonitor *gm = gm_list[i];
-    HyprMon *hm = hm_list[i];
+    HyprMon *hm = g_ptr_array_index(chosen, i);
     Overlay *o = g_new0(Overlay, 1);
     o->app = &app;
-    o->gmon = gm; /* takes the reference from the list model */
+    o->output = g_ptr_array_index(wl_outs, i);
     o->name = g_strdup(hm->name);
-    GdkRectangle geo;
-    gdk_monitor_get_geometry(gm, &geo);
-    o->vw = geo.width > 0 ? geo.width : hm->w;
-    o->vh = geo.height > 0 ? geo.height : hm->h;
-    o->focused = hm->focused;
-    o->dpms_off = hm->dpms_off;
+    o->vw = hm->w;
+    o->vh = hm->h;
+    o->scale = hm->scale > 0 ? hm->scale : 1;
+    o->focused = hm->focused || n == 1;
     o->resize_handle = -1;
     o->bar_hover = o->bar_press = -1;
     o->marks = g_ptr_array_new_with_free_func(mark_free);
+    o->bufs[0].owner = o->bufs[1].owner = o;
     load_windows(o, hm, carr);
     g_ptr_array_add(app.overlays, o);
-    build_window(o);
+    create_surface(o);
   }
-  mark_time("windows realized");
+  wl_display_flush(W.display);
+
+  /* Keyboard and fonts are loaded while the compositor captures. */
+  W.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+  const char *locale = g_getenv("LC_ALL");
+  if (!locale || !*locale) locale = g_getenv("LC_CTYPE");
+  if (!locale || !*locale) locale = g_getenv("LANG");
+  if (!locale || !*locale) locale = "C";
+  struct xkb_compose_table *table = xkb_compose_table_new_from_locale(W.xkb, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+  if (table) {
+    W.compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+  }
+  mark_time("keyboard compose table");
+  mark_time("prepared");
+
+  Frame *frames = g_new0(Frame, n);
   capture_finish(cap, frames);
   mark_time("capture");
 
   for (guint i = 0; i < app.overlays->len;) {
     Overlay *o = g_ptr_array_index(app.overlays, i);
-    guint k = 0; /* this overlay's index in the monitor lists */
-    while (k < n && gm_list[k] != o->gmon) k++;
+    guint k = 0;
+    while (k < n && g_ptr_array_index(wl_outs, k) != o->output) k++;
     bool packed = false;
-    if (!frames[k].pixels && o->dpms_off) {
-      g_printerr("dshot-omarchy: %s está apagado\n", o->name);
-      gtk_window_destroy(o->window);
-      g_ptr_array_remove_index(app.overlays, i);
-      continue;
-    }
-    if (!frames[k].pixels) { /* protocol missing or rotated output: grim */
+    if (!frames[k].pixels) { /* rotated output, or no frame in time: grim */
       g_autoptr(GError) err = NULL;
       GSubprocess *p = grim_start(o->name);
       frames[k].pixels = grim_finish(p, &frames[k].width, &frames[k].height, &err);
@@ -1425,7 +1870,7 @@ int main(int argc, char **argv) {
       packed = true;
       if (!frames[k].pixels) {
         g_printerr("dshot-omarchy: no se pudo capturar %s: %s\n", o->name, err ? err->message : "?");
-        gtk_window_destroy(o->window);
+        destroy_surface(o);
         g_ptr_array_remove_index(app.overlays, i);
         continue;
       }
@@ -1435,41 +1880,56 @@ int main(int argc, char **argv) {
     o->ih = frames[k].height;
     o->stride = frames[k].stride;
     o->packed_rgb = packed;
-    o->texture = gdk_memory_texture_new(o->iw, o->ih, packed ? GDK_MEMORY_R8G8B8 : GDK_MEMORY_B8G8R8X8, o->pixels,
-                                        (gsize)o->stride);
+    if (!packed && frames[k].transform == 0) { /* BGRX is cairo's own RGB24 layout: used in place */
+      o->shot = cairo_image_surface_create_for_data((unsigned char *)g_bytes_get_data(o->pixels, NULL),
+                                                    CAIRO_FORMAT_RGB24, o->iw, o->ih, o->stride);
+    } else if (!packed) { /* a rotated monitor: turn the panel-oriented frame upright */
+      cairo_surface_t *raw = cairo_image_surface_create_for_data((unsigned char *)g_bytes_get_data(o->pixels, NULL),
+                                                                 CAIRO_FORMAT_RGB24, o->iw, o->ih, o->stride);
+      o->shot = upright(raw, frames[k].transform);
+      cairo_surface_destroy(raw);
+      g_clear_pointer(&o->pixels, g_bytes_unref);
+      o->iw = cairo_image_surface_get_width(o->shot);
+      o->ih = cairo_image_surface_get_height(o->shot);
+      o->stride = cairo_image_surface_get_stride(o->shot);
+    } else {
+      o->shot = cairo_image_surface_create(CAIRO_FORMAT_RGB24, o->iw, o->ih);
+      const guint8 *px = g_bytes_get_data(o->pixels, NULL);
+      guint8 *dst = cairo_image_surface_get_data(o->shot);
+      int ds = cairo_image_surface_get_stride(o->shot);
+      for (int y = 0; y < o->ih; y++) {
+        guint32 *row = (guint32 *)(dst + (gsize)y * ds);
+        const guint8 *src = px + (gsize)y * o->stride;
+        for (int x = 0; x < o->iw; x++, src += 3) row[x] = 0xff000000u | (guint32)src[0] << 16 | (guint32)src[1] << 8 | src[2];
+      }
+      cairo_surface_mark_dirty(o->shot);
+    }
     i++;
   }
   g_free(frames);
-  g_free(hm_list);
-  g_free(gm_list); /* the overlays keep their own references */
+  g_ptr_array_free(chosen, TRUE);
+  g_ptr_array_free(wl_outs, TRUE);
   if (app.overlays->len == 0) {
     notify("󰅙", "No se pudo capturar la pantalla", "La pantalla está apagada o el compositor no respondió.", NULL);
     return 1;
   }
-  mark_time("grim + textures");
-  bool any_focused = false;
-  for (guint i = 0; i < app.overlays->len; i++) any_focused |= ((Overlay *)g_ptr_array_index(app.overlays, i))->focused;
-  if (!any_focused) ((Overlay *)g_ptr_array_index(app.overlays, 0))->focused = true;
 
-  for (guint i = 0; i < app.overlays->len; i++) {
-    Overlay *o = g_ptr_array_index(app.overlays, i);
-    gtk_layer_set_keyboard_mode(o->window, o->focused ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                                                      : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_window_present(o->window);
-  }
+  /* Show: each surface is drawn as soon as it is configured (usually already). */
+  for (guint i = 0; i < app.overlays->len; i++) render(g_ptr_array_index(app.overlays, i));
+  wl_display_flush(W.display);
 
-  mark_time("windows built");
   app.loop = g_main_loop_new(NULL, FALSE);
+  attach_wayland_source();
+  /* The first frame has no text, so fonts load only once it is on screen. */
+  g_idle_add(warm_fonts, &app);
   g_unix_signal_add(SIGTERM, on_signal, &app);
   g_unix_signal_add(SIGINT, on_signal, &app);
   if (g_strcmp0(g_getenv("DSHOT_SELFTEST"), "1") == 0) g_timeout_add(300, selftest, &app);
   g_main_loop_run(app.loop);
 
-  for (guint i = 0; i < app.overlays->len; i++) {
-    Overlay *o = g_ptr_array_index(app.overlays, i);
-    gtk_window_destroy(o->window);
-  }
-  /* Let the compositor unmap the layers before exiting. */
-  while (g_main_context_pending(NULL)) g_main_context_iteration(NULL, FALSE);
+  for (guint i = 0; i < app.overlays->len; i++) destroy_surface(g_ptr_array_index(app.overlays, i));
+  wl_display_flush(W.display);
+  wl_display_roundtrip(W.display);
+  wl_display_disconnect(W.display);
   return app.exit_status;
 }

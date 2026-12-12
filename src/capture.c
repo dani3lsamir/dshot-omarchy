@@ -1,7 +1,6 @@
 #define _GNU_SOURCE /* memfd_create */
 #include "capture.h"
 
-#include <gdk/wayland/gdkwayland.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -127,7 +126,7 @@ static bool all(Job *jobs, guint n, bool done_field_ready) {
 /* Dispatches the private queue, waiting at most until `deadline` (monotonic µs). False on
  * timeout or error: a monitor that is off (DPMS) never produces a frame. */
 static bool dispatch_until(struct wl_display *wl, struct wl_event_queue *q, gint64 deadline) {
-  /* Events already queued (often read by GTK on our behalf): handle them and let the caller
+  /* Events already queued (possibly read while handling other events): handle them and let the caller
    * check whether it is done before waiting for more. */
   if (wl_display_prepare_read_queue(wl, q) != 0) return wl_display_dispatch_queue_pending(wl, q) >= 0;
   wl_display_flush(wl);
@@ -157,11 +156,10 @@ static void unmap_frame(gpointer data) {
   g_free(copy);
 }
 
-Capture *capture_begin(GdkDisplay *display, GdkMonitor **monitors, guint n) {
-  if (!GDK_IS_WAYLAND_DISPLAY(display)) return NULL;
+Capture *capture_begin(struct wl_display *wl, struct wl_output **outputs, guint n) {
   Capture *c = g_new0(Capture, 1);
-  c->wl = gdk_wayland_display_get_wl_display(display);
-  /* A private queue so GTK's own event handling is untouched. */
+  c->wl = wl;
+  /* A private queue, so the capture can be waited for independently of the UI's events. */
   c->queue = wl_display_create_queue(c->wl);
   c->wrapped = wl_proxy_create_wrapper(c->wl);
   wl_proxy_set_queue((struct wl_proxy *)c->wrapped, c->queue);
@@ -174,8 +172,8 @@ Capture *capture_begin(GdkDisplay *display, GdkMonitor **monitors, guint n) {
   if (!(g->shm && g->copy && g->sources)) return c;
 
   for (guint i = 0; i < n; i++) {
-    if (!monitors[i]) continue; /* the caller reads this one with grim */
-    struct wl_output *out = gdk_wayland_monitor_get_wl_output(monitors[i]);
+    if (!outputs[i]) continue; /* the caller reads this one with grim */
+    struct wl_output *out = outputs[i];
     if (!out) continue;
     c->jobs[i].source = ext_output_image_capture_source_manager_v1_create_source(g->sources, out);
     c->jobs[i].session = ext_image_copy_capture_manager_v1_create_session(g->copy, c->jobs[i].source, 0);
@@ -220,13 +218,14 @@ void capture_finish(Capture *c, Frame *frames) {
   }
   for (guint i = 0; i < c->n; i++) {
     Job *j = &c->jobs[i];
-    /* Rotated outputs arrive in panel orientation: leave those to grim. */
-    if (j->ready && !j->failed && j->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+    /* Rotations (90/180/270) are undone by the caller; flipped outputs are left to grim. */
+    if (j->ready && !j->failed && j->transform <= WL_OUTPUT_TRANSFORM_270) {
       Job *keep = g_memdup2(j, sizeof *j); /* the mapping now belongs to the GBytes */
       frames[i].pixels = g_bytes_new_with_free_func(j->data, j->size, unmap_frame, keep);
       frames[i].width = j->width;
       frames[i].height = j->height;
       frames[i].stride = j->stride;
+      frames[i].transform = j->transform;
       j->data = NULL;
     }
     if (j->frame) ext_image_copy_capture_frame_v1_destroy(j->frame);
