@@ -1,0 +1,5 @@
+build/
+pkg/
+src/dshot-omarchy/
+*.pkg.tar.zst
+*.tar.gz
