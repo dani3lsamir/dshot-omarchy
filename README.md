@@ -47,7 +47,7 @@ wl-clipboard, tesseract).
 git clone https://github.com/dani3lsamir/dshot-omarchy.git
 cd dshot-omarchy
 ./install.sh                                                          # key: Super+Shift+D
-./install.sh --keys "PRINT" "SUPER + SHIFT + S" "SUPER + CTRL + ALT + C"  # or take over Omarchy's screenshot keys
+./install.sh --keys "PRINT" "SUPER + SHIFT + S"   # or take over the screenshot keys
 ```
 
 It installs to `~/.local` (no sudo), writes `~/.config/hypr/dshot.lua` (overlay rule without animation, and
