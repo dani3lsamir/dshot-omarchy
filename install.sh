@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Installs dshot-omarchy for the current user (no sudo): builds it, copies it to ~/.local and
+# Installs omashot for the current user (no sudo): builds it, copies it to ~/.local and
 # adds its Hyprland rule and keys. Everything it needs already ships with Omarchy.
 #
 #   ./install.sh                                   key: Super+Shift+D (other keys untouched)
-#   ./install.sh --keys "PRINT" "SUPER + SHIFT + S" bind these keys to dshot instead
-#   ./install.sh --no-keys                         no key at all (run dshot-omarchy yourself)
+#   ./install.sh --keys "PRINT" "SUPER + SHIFT + S" bind these keys to omashot instead
+#   ./install.sh --no-keys                         no key at all (run omashot yourself)
 set -euo pipefail
 
 KEYS=("SUPER + SHIFT + D")
@@ -22,10 +22,10 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="$HOME/.local"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 HYPR="$CONFIG/hypr"
-MODULE="$HYPR/dshot.lua"
-# pcall: if dshot.lua is ever missing or broken, Hyprland ignores it instead of reporting an error.
-REQUIRE='pcall(require, "hypr.dshot")  -- dshot-omarchy (install.sh)'
-STATE="${XDG_DATA_HOME:-$HOME/.local/share}/dshot-omarchy"
+MODULE="$HYPR/omashot.lua"
+# pcall: if omashot.lua is ever missing or broken, Hyprland ignores it instead of reporting an error.
+REQUIRE='pcall(require, "hypr.omashot")  -- omashot (install.sh)'
+STATE="${XDG_DATA_HOME:-$HOME/.local/share}/omashot"
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
@@ -56,16 +56,16 @@ command -v update-desktop-database >/dev/null && update-desktop-database -q "$PR
 if [ -f "$HYPR/hyprland.lua" ]; then
   say "Hyprland: overlay rule${KEYS:+ and key(s): ${KEYS[*]}}"
   {
-    echo "-- dshot-omarchy (written by install.sh; removed by ~/.local/share/dshot-omarchy/uninstall.sh)."
+    echo "-- omashot (written by install.sh; removed by ~/.local/share/omashot/uninstall.sh)."
     echo "-- The capture shows a frozen frame: it must appear at once, without animation."
-    echo 'hl.layer_rule({ match = { namespace = "^dshot$" }, no_anim = true, animation = "none" })'
+    echo 'hl.layer_rule({ match = { namespace = "^omashot$" }, no_anim = true, animation = "none" })'
     for k in "${KEYS[@]}"; do
-      echo "o.rebind(\"$k\", \"Screenshot (dshot)\", \"$PREFIX/bin/dshot-omarchy\")"
+      echo "o.rebind(\"$k\", \"Screenshot (omashot)\", \"$PREFIX/bin/omashot\")"
     done
   } > "$MODULE"
   if ! grep -qxF "$REQUIRE" "$HYPR/hyprland.lua"; then
-    [ -f "$STATE/hyprland.lua.before-dshot" ] || cp "$HYPR/hyprland.lua" "$STATE/hyprland.lua.before-dshot"
-    sed -i '/^require("hypr\.dshot")/d; /^pcall(require, "hypr\.dshot")/d' "$HYPR/hyprland.lua"  # older form
+    [ -f "$STATE/hyprland.lua.before-omashot" ] || cp "$HYPR/hyprland.lua" "$STATE/hyprland.lua.before-omashot"
+    sed -i '/^require("hypr\.omashot")/d; /^pcall(require, "hypr\.omashot")/d' "$HYPR/hyprland.lua"  # older form
     [ -n "$(tail -c1 "$HYPR/hyprland.lua")" ] && echo >> "$HYPR/hyprland.lua"
     printf '%s\n' "$REQUIRE" >> "$HYPR/hyprland.lua"
   fi
@@ -78,5 +78,5 @@ if [ -f "$HYPR/hyprland.lua" ]; then
 fi
 
 echo
-echo "Done. Screenshot with: ${KEYS[*]:-dshot-omarchy}"
+echo "Done. Screenshot with: ${KEYS[*]:-omashot}"
 echo "Uninstall: $STATE/uninstall.sh"

@@ -96,7 +96,7 @@ static const struct ext_image_copy_capture_frame_v1_listener frame_listener = {
 static bool make_buffer(Job *j, struct wl_shm *shm) {
   j->stride = j->width * 4;
   j->size = (size_t)j->stride * j->height;
-  int fd = memfd_create("dshot-frame", MFD_CLOEXEC);
+  int fd = memfd_create("omashot-frame", MFD_CLOEXEC);
   if (fd < 0) return false;
   if (ftruncate(fd, (off_t)j->size) < 0) {
     close(fd);
@@ -211,7 +211,7 @@ void capture_finish(Capture *c, Frame *frames) {
   gint64 deadline = g_get_monotonic_time() + 300 * 1000;
   while (!all(c->jobs, c->n, true))
     if (!dispatch_until(c->wl, c->queue, deadline)) break;
-  for (guint i = 0; g_getenv("DSHOT_TIMING") && i < c->n; i++) {
+  for (guint i = 0; g_getenv("OMASHOT_TIMING") && i < c->n; i++) {
     Job *j = &c->jobs[i];
     g_print("capture[%u]: session=%d constraints=%d %dx%d ready=%d failed=%d transform=%u\n", i, j->session != NULL,
             j->constraints_done, j->width, j->height, j->ready, j->failed, j->transform);

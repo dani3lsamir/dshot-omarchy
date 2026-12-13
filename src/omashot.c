@@ -1,5 +1,5 @@
 #define _GNU_SOURCE /* memfd_create */
-/* dshot-omarchy: Lightshot-style screenshot, annotation and OCR for Omarchy (Hyprland).
+/* omashot: Lightshot-style screenshot, annotation and OCR for Omarchy (Hyprland).
  *
  * No toolkit: one Wayland connection, a layer-shell surface drawn by hand with cairo into shared
  * memory, input read directly (xkbcommon for the keyboard). The focused monitor is captured in
@@ -175,7 +175,7 @@ static void set_cursor(uint32_t shape);
 static gint64 start_time;
 
 static void mark_time(const char *what) {
-  if (g_getenv("DSHOT_TIMING")) g_print("timing: %s %.0f ms\n", what, (g_get_monotonic_time() - start_time) / 1000.0);
+  if (g_getenv("OMASHOT_TIMING")) g_print("timing: %s %.0f ms\n", what, (g_get_monotonic_time() - start_time) / 1000.0);
 }
 
 static Rgb current_color(App *a) { return PALETTE[a->color % PALETTE_N]; }
@@ -213,7 +213,7 @@ static void notify(const char *glyph, const char *headline, const char *body, co
   if (omarchy) {
     g_ptr_array_add(argv, "omarchy-notification-send");
     g_ptr_array_add(argv, "--app-name");
-    g_ptr_array_add(argv, "dshot");
+    g_ptr_array_add(argv, "omashot");
     if (glyph) {
       g_ptr_array_add(argv, "-g");
       g_ptr_array_add(argv, (char *)glyph);
@@ -225,7 +225,7 @@ static void notify(const char *glyph, const char *headline, const char *body, co
   } else {
     g_ptr_array_add(argv, "notify-send");
     g_ptr_array_add(argv, "-a");
-    g_ptr_array_add(argv, "dshot");
+    g_ptr_array_add(argv, "omashot");
   }
   g_ptr_array_add(argv, (char *)headline);
   if (body) g_ptr_array_add(argv, (char *)body);
@@ -663,7 +663,7 @@ static bool wl_copy(GBytes *data, const char *mime) {
   const char *argv[] = {"wl-copy", "--type", mime, NULL};
   g_autoptr(GError) err = NULL;
   g_autoptr(GBytes) out = run(argv, data, &err);
-  if (err) g_printerr("dshot: wl-copy: %s\n", err->message);
+  if (err) g_printerr("omashot: wl-copy: %s\n", err->message);
   return err == NULL;
 }
 
@@ -690,11 +690,11 @@ static void save_image(Overlay *o) {
   g_mkdir_with_parents(dir, 0755);
   g_autoptr(GDateTime) now = g_date_time_new_now_local();
   g_autofree char *stamp = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S");
-  g_autofree char *name = g_strdup_printf("dshot-%s.png", stamp);
+  g_autofree char *name = g_strdup_printf("omashot-%s.png", stamp);
   g_autofree char *path = g_build_filename(dir, name, NULL);
   for (int i = 2; g_file_test(path, G_FILE_TEST_EXISTS); i++) {
     g_free(path);
-    g_autofree char *n2 = g_strdup_printf("dshot-%s-%d.png", stamp, i);
+    g_autofree char *n2 = g_strdup_printf("omashot-%s-%d.png", stamp, i);
     path = g_build_filename(dir, n2, NULL);
   }
   cairo_surface_t *img = composed(o);
@@ -954,7 +954,7 @@ static void on_release(Overlay *o, guint button, double x, double y) {
       o->has_sel = true;
       a->owner = o;
     }
-    a->tool = TOOL_RECT; /* once a region is chosen, dragging inside it draws (as in dshot) */
+    a->tool = TOOL_RECT; /* once a region is chosen, dragging inside it draws (as in omashot) */
     update_cursor(o, x, y);
     redraw(o);
     return;
@@ -1078,7 +1078,7 @@ static bool buffer_alloc(Buffer *b, int w, int h) {
   b->h = h;
   b->stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, w);
   b->size = (size_t)b->stride * h;
-  int fd = memfd_create("dshot-buffer", MFD_CLOEXEC);
+  int fd = memfd_create("omashot-buffer", MFD_CLOEXEC);
   if (fd < 0) return false;
   if (ftruncate(fd, (off_t)b->size) < 0) {
     close(fd);
@@ -1182,7 +1182,7 @@ static void create_surface(Overlay *o) {
     wp_fractional_scale_v1_add_listener(o->fractional, &fractional_listener, o);
   }
   o->layer = zwlr_layer_shell_v1_get_layer_surface(W.layer_shell, o->surface, o->output,
-                                                   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "dshot");
+                                                   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "omashot");
   zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o);
   zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
                                                  ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -1664,7 +1664,7 @@ static int lock_fd = -1;
 
 /* Pressing the key again while a capture is open closes it (as Omasnap does). */
 static bool acquire_lock(void) {
-  g_autofree char *path = g_build_filename(g_get_user_runtime_dir(), "dshot-omarchy.lock", NULL);
+  g_autofree char *path = g_build_filename(g_get_user_runtime_dir(), "omashot.lock", NULL);
   lock_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock_fd < 0) return true; /* no runtime dir: just run */
   if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
@@ -1681,7 +1681,7 @@ static bool acquire_lock(void) {
   return false;
 }
 
-/* DSHOT_SELFTEST=1 (tests only): drives the pointer handlers of the focused monitor the way a
+/* OMASHOT_SELFTEST=1 (tests only): drives the pointer handlers of the focused monitor the way a
  * user would (select a region, draw a rectangle and an arrow, start a text), so the session can
  * then be finished with real keys (wtype) and the result checked. */
 static gboolean selftest(gpointer data) {
@@ -1734,18 +1734,18 @@ int main(int argc, char **argv) {
   start_time = g_get_monotonic_time();
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--version")) {
-      puts("dshot-omarchy " DSHOT_VERSION);
+      puts("omashot " OMASHOT_VERSION);
       return 0;
     }
     if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("Usage: dshot-omarchy\n\nLightshot-style screenshot for Omarchy: drag a region, click a window, or click empty\n"
+      puts("Usage: omashot\n\nLightshot-style screenshot for Omarchy: drag a region, click a window, or click empty\n"
            "space for the whole monitor; draw, then copy (Ctrl+C / Enter), save (Ctrl+S) or copy the\n"
            "text (O, OCR in Spanish and English). Esc closes; pressing the key again closes it too.");
       return 0;
     }
   }
   if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
-    g_printerr("dshot-omarchy: needs Hyprland (Omarchy).\n");
+    g_printerr("omashot: needs Hyprland (Omarchy).\n");
     return 1;
   }
   if (!acquire_lock()) return 0;
@@ -1753,20 +1753,20 @@ int main(int argc, char **argv) {
 
   g_autoptr(GArray) hmons = hypr_monitors();
   if (hmons->len == 0) {
-    g_printerr("dshot-omarchy: Hyprland returned no monitors.\n");
+    g_printerr("omashot: Hyprland returned no monitors.\n");
     return 1;
   }
   bool any_on = false;
   for (guint j = 0; j < hmons->len; j++) any_on |= !g_array_index(hmons, HyprMon, j).dpms_off;
   if (!any_on) { /* like Omasnap: nothing to capture while the screens are off */
-    g_printerr("dshot-omarchy: the screens are off.\n");
+    g_printerr("omashot: the screens are off.\n");
     return 1;
   }
 
   W.outputs = g_ptr_array_new();
   W.display = wl_display_connect(NULL);
   if (!W.display) {
-    g_printerr("dshot-omarchy: no Wayland connection.\n");
+    g_printerr("omashot: no Wayland connection.\n");
     return 1;
   }
   W.registry = wl_display_get_registry(W.display);
@@ -1774,13 +1774,13 @@ int main(int argc, char **argv) {
   wl_display_roundtrip(W.display); /* globals */
   wl_display_roundtrip(W.display); /* output names, seat capabilities */
   if (!W.compositor || !W.shm || !W.layer_shell) {
-    g_printerr("dshot-omarchy: the compositor does not offer layer-shell.\n");
+    g_printerr("omashot: the compositor does not offer layer-shell.\n");
     return 1;
   }
   mark_time("wayland");
 
-  /* Like Omasnap, only the monitor you are working on (DSHOT_ALL_MONITORS=1 for all). */
-  bool all_monitors = g_strcmp0(g_getenv("DSHOT_ALL_MONITORS"), "1") == 0;
+  /* Like Omasnap, only the monitor you are working on (OMASHOT_ALL_MONITORS=1 for all). */
+  bool all_monitors = g_strcmp0(g_getenv("OMASHOT_ALL_MONITORS"), "1") == 0;
   bool have_focused = any_focused_monitor(hmons);
   GPtrArray *chosen = g_ptr_array_new();  /* HyprMon* */
   GPtrArray *wl_outs = g_ptr_array_new(); /* struct wl_output* paired with `chosen` */
@@ -1797,7 +1797,7 @@ int main(int argc, char **argv) {
   }
   guint n = chosen->len;
   if (n == 0) {
-    g_printerr("dshot-omarchy: the active monitor was not found.\n");
+    g_printerr("omashot: the active monitor was not found.\n");
     return 1;
   }
 
@@ -1806,7 +1806,7 @@ int main(int argc, char **argv) {
   struct wl_output **ext = g_new0(struct wl_output *, n);
   for (guint i = 0; i < n; i++)
     ext[i] = ((HyprMon *)g_ptr_array_index(chosen, i))->transform <= 3 ? g_ptr_array_index(wl_outs, i) : NULL;
-  Capture *cap = g_getenv("DSHOT_GRIM") ? NULL : capture_begin(W.display, ext, n);
+  Capture *cap = g_getenv("OMASHOT_GRIM") ? NULL : capture_begin(W.display, ext, n);
   g_free(ext);
   mark_time("capture requested");
 
@@ -1869,7 +1869,7 @@ int main(int argc, char **argv) {
       frames[k].stride = frames[k].width * 3;
       packed = true;
       if (!frames[k].pixels) {
-        g_printerr("dshot-omarchy: could not capture %s: %s\n", o->name, err ? err->message : "?");
+        g_printerr("omashot: could not capture %s: %s\n", o->name, err ? err->message : "?");
         destroy_surface(o);
         g_ptr_array_remove_index(app.overlays, i);
         continue;
@@ -1924,7 +1924,7 @@ int main(int argc, char **argv) {
   g_idle_add(warm_fonts, &app);
   g_unix_signal_add(SIGTERM, on_signal, &app);
   g_unix_signal_add(SIGINT, on_signal, &app);
-  if (g_strcmp0(g_getenv("DSHOT_SELFTEST"), "1") == 0) g_timeout_add(300, selftest, &app);
+  if (g_strcmp0(g_getenv("OMASHOT_SELFTEST"), "1") == 0) g_timeout_add(300, selftest, &app);
   g_main_loop_run(app.loop);
 
   for (guint i = 0; i < app.overlays->len; i++) destroy_surface(g_ptr_array_index(app.overlays, i));

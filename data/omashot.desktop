@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=dshot
+Name=omashot
 GenericName=Screenshot
 Comment=Capture, mark up and copy text (OCR), Lightshot style
-Exec=dshot-omarchy
-Icon=dshot-omarchy
+Exec=omashot
+Icon=omashot
 Terminal=false
 StartupNotify=false
 Categories=Utility;Graphics;

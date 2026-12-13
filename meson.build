@@ -1,5 +1,5 @@
-project('dshot-omarchy', 'c',
-  version : '0.2.1',
+project('omashot', 'c',
+  version : '0.3.0',
   license : 'MIT',
   meson_version : '>= 1.0',
   default_options : ['c_std=gnu17', 'warning_level=2', 'buildtype=release', 'b_lto=true'])
@@ -36,15 +36,15 @@ endforeach
 
 geom = static_library('geom', 'src/geom.c', dependencies : m)
 
-executable('dshot-omarchy', 'src/dshot.c', 'src/capture.c', protocol_sources,
+executable('omashot', 'src/omashot.c', 'src/capture.c', protocol_sources,
   link_with : geom,
   dependencies : [wayland, cairo, pangocairo, gio, json, xkb, m],
-  c_args : ['-DDSHOT_VERSION="' + meson.project_version() + '"', '-Wno-unused-parameter'],
+  c_args : ['-DOMASHOT_VERSION="' + meson.project_version() + '"', '-Wno-unused-parameter'],
   install : true)
 
 test('geom', executable('test-geom', 'tests/test_geom.c', link_with : geom, dependencies : m))
 
-install_data('data/dshot-omarchy.desktop', install_dir : get_option('datadir') / 'applications')
-install_data('data/dshot-omarchy.svg', install_dir : get_option('datadir') / 'icons/hicolor/scalable/apps')
-install_data('data/dshot.lua', install_dir : get_option('datadir') / 'dshot-omarchy')
-install_data('LICENSE', install_dir : get_option('datadir') / 'licenses/dshot-omarchy')
+install_data('data/omashot.desktop', install_dir : get_option('datadir') / 'applications')
+install_data('data/omashot.svg', install_dir : get_option('datadir') / 'icons/hicolor/scalable/apps')
+install_data('data/omashot.lua', install_dir : get_option('datadir') / 'omashot')
+install_data('LICENSE', install_dir : get_option('datadir') / 'licenses/omashot')

@@ -1,4 +1,4 @@
-# dshot-omarchy
+# omashot
 
 Lightshot-style screenshot, annotation and OCR, made for **Omarchy (Arch + Hyprland)**. A native C program
 with **no toolkit**: no GTK, no Qt, no Python. It talks to Hyprland directly (Wayland + layer-shell) and draws
@@ -19,7 +19,7 @@ On an Omarchy laptop it appears in ~75 ms (Omasnap: ~170 ms) and uses ~41 MB of 
 - Colors follow the **current Omarchy theme** (`~/.local/state/omarchy/current/theme/colors.toml`).
 - Captures only the active monitor (rotated monitors too), in process with `ext-image-copy-capture`, like
   Omasnap; `grim` is only a fallback (if the compositor gives no frame within 0.3 s).
-  `DSHOT_ALL_MONITORS=1` covers every monitor.
+  `OMASHOT_ALL_MONITORS=1` covers every monitor.
 - Pressing the key again while a capture is open closes it.
 
 ## Keys
@@ -44,15 +44,15 @@ Everything it needs already ships with Omarchy (wayland, cairo, pango, json-glib
 wl-clipboard, tesseract).
 
 ```sh
-git clone https://github.com/dani3lsamir/dshot-omarchy.git
-cd dshot-omarchy
+git clone https://github.com/dani3lsamir/omashot.git
+cd omashot
 ./install.sh                                                          # key: Super+Shift+D
 ./install.sh --keys "PRINT" "SUPER + SHIFT + S"   # or take over the screenshot keys
 ```
 
-It installs to `~/.local` (no sudo), writes `~/.config/hypr/dshot.lua` (overlay rule without animation, and
-the keys) and adds one guarded line `pcall(require, "hypr.dshot")` to `hyprland.lua` (if the module is
-missing or broken, Hyprland ignores it). Uninstall: `~/.local/share/dshot-omarchy/uninstall.sh` (leaves
+It installs to `~/.local` (no sudo), writes `~/.config/hypr/omashot.lua` (overlay rule without animation, and
+the keys) and adds one guarded line `pcall(require, "hypr.omashot")` to `hyprland.lua` (if the module is
+missing or broken, Hyprland ignores it). Uninstall: `~/.local/share/omashot/uninstall.sh` (leaves
 `hyprland.lua` as it was).
 
 As an Arch package: `makepkg -si` with the repo's `PKGBUILD`.
@@ -63,8 +63,8 @@ As an Arch package: `makepkg -si` with the repo's `PKGBUILD`.
 meson setup build && meson compile -C build && meson test -C build
 ```
 
-For development: `DSHOT_TIMING=1` prints startup timings; `DSHOT_GRIM=1` forces capture with grim;
-`DSHOT_SELFTEST=1` drives the selection and drawing without a mouse (tests).
+For development: `OMASHOT_TIMING=1` prints startup timings; `OMASHOT_GRIM=1` forces capture with grim;
+`OMASHOT_SELFTEST=1` drives the selection and drawing without a mouse (tests).
 
 `protocols/wlr-layer-shell-unstable-v1.xml` comes from wlr-protocols (its own license, included in the file).
 
