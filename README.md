@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="96" alt="omashot"></p>
+
 # omashot
 
 Lightshot-style screenshot, annotation and OCR, made for **Omarchy (Arch + Hyprland)**. A native C program
@@ -6,6 +8,8 @@ everything by hand with cairo. No tray and nothing running in the background: pr
 mark it up in place, and it closes.
 
 On an Omarchy laptop it appears in ~75 ms (Omasnap: ~170 ms) and uses ~41 MB of RAM (Omasnap: ~74 MB).
+
+![omashot: a selection with a rectangle, an arrow and the toolbar](assets/screenshot.png)
 
 ## What it does
 
